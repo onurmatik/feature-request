@@ -313,6 +313,82 @@ class IssueApiTest(TestCase):
         self.issue.refresh_from_db()
         self.assertEqual(self.issue.status, Issue.Status.OPEN)
 
+    def test_summary_pages_match_full_order_with_ties_and_search_the_entire_board(self):
+        Issue.objects.bulk_create([
+            Issue(project=self.project, author=self.owner, title=f"Request {i}") for i in range(52)
+        ])
+        Issue.objects.filter(project=self.project).update(created_at=self.issue.created_at)
+        IssueComment.objects.create(issue=self.secondary_issue, author=self.owner, body="Last activity")
+        base = f"/api/owners/{self.owner.handle}"
+        full = self.client.get(f"{base}/issues").json()
+        path = f"{base}/issue-summaries"
+        with self.assertNumQueries(3):
+            page = self.client.get(path).json()
+        self.assertEqual(len(page["items"]), 25)
+        self.assertEqual(page["total"], 54)
+        self.assertTrue(page["has_requests"])
+        self.assertEqual(set(page["items"][0]), {
+            "id", "project_id", "title", "issue_type", "priority", "status", "upvotes_count", "created_at",
+        })
+        items = list(page["items"])
+        for _ in range(2):
+            page = self.client.get(path, {"cursor": page["next_cursor"]}).json()
+            items.extend(page["items"])
+        self.assertIsNone(page["next_cursor"])
+        self.assertEqual([item["id"] for item in items], [row["id"] for row in full])
+        self.assertEqual(items[-1]["id"], self.issue.pk)
+        hit = self.client.get(path, {"q": "VOTE ON ROADMAP"}).json()
+        self.assertEqual(hit["total"], 1)
+        self.assertEqual(hit["items"][0]["id"], self.issue.id)
+        self.assertEqual(self.client.get(path, {"q": f"#{self.issue.id}"}).json()["items"], hit["items"])
+
+    def test_summary_sort_filters_and_cursor_are_scoped_to_the_board(self):
+        IssueUpvote.objects.create(issue=self.issue, user=self.other_user)
+        path = f"/api/owners/{self.owner.handle}/issue-summaries"
+        for sort, first in (("votes", self.issue), ("newest", self.secondary_issue)):
+            page = self.client.get(path, {"sort": sort, "limit": 1}).json()
+            self.assertEqual(page["items"][0]["id"], first.pk)
+            cursor = page["next_cursor"]
+            second = self.client.get(path, {"sort": sort, "cursor": cursor}).json()
+            self.assertNotEqual(second["items"][0]["id"], first.pk)
+            self.assertIsNone(second["next_cursor"])
+            for changed in ({"sort": "recent"}, {"q": "request"}, {"project_slug": self.project.slug},
+                            {"priority": 2}, {"cursor": cursor + "x"}):
+                result = self.client.get(path, {"sort": sort, "cursor": cursor, **changed})
+                self.assertEqual(result.status_code, 400)
+        for bad in ({"limit": 0}, {"limit": 51}, {"sort": "unknown"}, {"q": "x" * 201}):
+            self.assertEqual(self.client.get(path, bad).status_code, 400)
+        self.assertEqual(self.client.get(path, {"project_slug": "missing"}).status_code, 404)
+        query = {"project_slug": self.secondary_project.slug, "issue_type": "bug", "priority": 3}
+        self.assertEqual(self.client.get(path, query).json()["total"], 1)
+
+    def test_summary_distinguishes_empty_and_completed_projects_and_omits_archived(self):
+        path = f"/api/owners/{self.owner.handle}/issue-summaries"
+        Issue.objects.filter(pk=self.issue.pk).update(status=Issue.Status.DONE)
+        Project.objects.filter(pk=self.secondary_project.pk).update(archived_at=timezone.now())
+        result = self.client.get(path, {"status": "active"}).json()
+        self.assertEqual(result, {"items": [], "total": 0, "has_requests": True, "next_cursor": None})
+        self.assertEqual(self.client.get(path).json()["total"], 1)
+        empty = Project.objects.create(owner=self.owner, slug="empty", name="Empty")
+        result = self.client.get(path, {"project_slug": empty.slug, "status": "active"}).json()
+        self.assertFalse(result["has_requests"])
+
+    def test_issue_aggregates_preserve_independent_counts_and_latest_activity(self):
+        for user in (self.owner, self.other_user):
+            IssueUpvote.objects.create(issue=self.issue, user=user)
+            IssueComment.objects.create(issue=self.issue, author=user, body="Reply")
+            IssueDeliveryArtifact.objects.create(
+                issue=self.issue, added_by=user, kind="other", url=f"https://example.test/{user.pk}",
+            )
+        latest = IssueEvent.objects.create(issue=self.issue, actor=self.owner, event_type="status_changed")
+        with self.assertNumQueries(1):
+            result = self.client.get(f"/api/issues/{self.issue.pk}").json()
+        for name in ("upvotes_count", "comments_count", "delivery_artifacts_count"):
+            self.assertEqual(result[name], 2)
+        self.assertEqual(result["last_activity_at"], latest.created_at.isoformat())
+        self.assertEqual(result["description"], self.issue.description)
+        self.assertEqual(self.client.get(f"/api/issues/{self.secondary_issue.pk}").json()["upvotes_count"], 0)
+
     def test_issue_lists_support_bounded_limit(self):
         Issue.objects.create(
             project=self.project,
@@ -741,6 +817,12 @@ class IssueApiTest(TestCase):
             author=self.owner,
             body="Recent useful comment.",
         )
+        Issue.objects.create(
+            project=comment_project,
+            author=external_owner,
+            title="Open request without an interaction",
+        )
+        IssueUpvote.objects.create(issue=comment_issue, user=second_external_owner)
         older_comment = IssueComment.objects.create(
             issue=closed_comment_issue,
             author=self.owner,
@@ -767,9 +849,10 @@ class IssueApiTest(TestCase):
             created_at=base_time - timedelta(days=2)
         )
 
-        response = self.client.get(
-            f"/api/owners/{self.owner.handle}/interacted-projects"
-        )
+        with self.assertNumQueries(2):
+            response = self.client.get(
+                f"/api/owners/{self.owner.handle}/interacted-projects"
+            )
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -784,7 +867,7 @@ class IssueApiTest(TestCase):
             item for item in payload if item["slug"] == comment_project.slug
         )
         self.assertEqual(comment_payload["owner_handle"], external_owner.handle)
-        self.assertEqual(comment_payload["open_issues_count"], 1)
+        self.assertEqual(comment_payload["open_issues_count"], 2)
 
     def test_featured_projects_lists_all_projects(self):
         second_public = Project.objects.create(

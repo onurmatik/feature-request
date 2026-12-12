@@ -217,6 +217,32 @@ body:has(dialog[open]) { overflow: hidden; }
   min-height: 0;
 }
 
+[data-request-board][data-pane-open="true"] .issue-list-shell,
+[data-request-board][data-pane-open="false"] [data-request-pane] {
+  @apply hidden lg:flex;
+}
+
+.issue-list-item[aria-current="page"] {
+  @apply bg-cyan-50 border-cyan-700;
+}
+
+.issue-list-item[aria-current="page"] h3 { @apply font-semibold; }
+
+.request-tools select.request-sort {
+  @apply w-auto ml-auto text-xs font-medium;
+}
+
+[data-request-pages]:not(:empty) {
+  @apply flex items-center justify-between gap-2 border-t px-3 py-1;
+}
+
+[data-request-pages] button {
+  @apply inline-flex items-center justify-center min-h-11 min-w-11 rounded-md text-cyan-800;
+}
+
+[data-request-pages] button:hover:enabled { @apply bg-cyan-50; }
+[data-request-pages] button:disabled { @apply text-gray-400; }
+
 .mobile-project-picker {
   max-height: min(34dvh, 260px);
   overflow-y: auto;

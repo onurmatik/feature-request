@@ -221,6 +221,10 @@ Project responses include `open_issues_count`, which counts issues with status `
 - `GET /api/owners/{owner_handle}/projects`
 - `GET /api/owners/{owner_handle}/interacted-projects`
 - `GET /api/owners/{owner_handle}/issues`
+- `GET /api/owners/{owner_handle}/issue-summaries` returns `items`, `total`, `has_requests` and `next_cursor`. Each page contains up to 25 summaries by default. Set `limit` from 1 to 50. Pass `next_cursor` as `cursor` with the same board, filters, search and sort until it is null.
+  - Use `project_slug`, `issue_type`, `status` and `priority` to filter. Search titles and descriptions with `q`, or use `#123` to include a request by ID.
+  - `sort=recent` follows the existing owner list order by latest comment or creation. Use `newest` for creation time or `votes` for upvote count. Changes to votes and comments can move requests between pages. Restart from the first page to refresh the order.
+  - `total` counts matches across pages. `has_requests` indicates whether the board has any requests before filtering. Fetch an individual request by ID for the full description.
 - `GET /api/projects/{owner_handle}/{project_slug}/issues`
 - `GET /api/projects/{owner_handle}/{project_slug}/duplicate-candidates`
 - `POST /api/projects/{owner_handle}/{project_slug}/issues`

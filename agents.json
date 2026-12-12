@@ -621,6 +621,13 @@
       ]
     },
     {
+      "name": "list_issue_summaries",
+      "method": "GET",
+      "path": "/api/owners/{owner_handle}/issue-summaries",
+      "auth": "none",
+      "description": "Read a board page without descriptions. Supports project_slug, issue_type, status, priority, q, sort (recent, newest, votes), cursor and limit (default 25, maximum 50)."
+    },
+    {
       "name": "list_project_issues",
       "method": "GET",
       "path": "/api/projects/{owner_handle}/{project_slug}/issues",

@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 
 from django.conf import settings
-from django.db.models import Count, F, Max
+from django.db.models import Count, F, OuterRef, Subquery
 from django.db.models.functions import Coalesce
 from openai import OpenAI
 
@@ -28,6 +28,7 @@ from .models import (
     IssueDeliveryArtifact,
     IssueEvent,
     IssueScopeAssessment,
+    IssueUpvote,
     Project,
     ProjectSpec,
     ProjectSpecChangeProposal,
@@ -144,13 +145,31 @@ def duplicate_candidate_dict(issue: Issue, *, title: str, description: str) -> d
     }
 
 
+def related_issue_count(model):
+    # Isolate each one-to-many relation so counts never multiply each other.
+    counts = (
+        model.objects.filter(issue_id=OuterRef("pk"))
+        .order_by()
+        .values("issue_id")
+        .annotate(total=Count("*"))
+        .values("total")
+    )
+    return Coalesce(Subquery(counts), 0)
+
+
+def latest_issue_comment():
+    latest = IssueComment.objects.filter(issue_id=OuterRef("pk")).order_by("-updated_at")
+    return Coalesce(Subquery(latest.values("updated_at")[:1]), F("created_at"))
+
+
 def annotated_issue_queryset():
-    return Issue.objects.filter(project__archived_at__isnull=True).select_related("project", "author", "duplicate_of").annotate(
-        upvotes_count=Count("upvotes", distinct=True),
-        comments_count=Count("comments", distinct=True),
-        delivery_artifacts_count=Count("delivery_artifacts", distinct=True),
-        _last_comment_at=Coalesce(Max("comments__updated_at"), F("created_at")),
-        _last_event_at=Max("events__created_at"),
+    events = IssueEvent.objects.filter(issue_id=OuterRef("pk")).order_by("-created_at")
+    return Issue.objects.filter(project__archived_at__isnull=True).select_related("project", "author").annotate(
+        upvotes_count=related_issue_count(IssueUpvote),
+        comments_count=related_issue_count(IssueComment),
+        delivery_artifacts_count=related_issue_count(IssueDeliveryArtifact),
+        _last_comment_at=latest_issue_comment(),
+        _last_event_at=Subquery(events.values("created_at")[:1]),
     )
 
 

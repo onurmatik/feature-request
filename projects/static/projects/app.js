@@ -20,6 +20,13 @@
     (item) => item.value && item.value !== "active",
   );
 
+  const PAGE_SIZE = 25;
+  const SORT_OPTIONS = [
+    { value: "recent", label: "Recent" },
+    { value: "newest", label: "Newest" },
+    { value: "votes", label: "Most votes" },
+  ];
+
   const PRIORITY_OPTIONS = [
     { value: "", label: "All Priorities" },
     { value: "1", label: "Low" },
@@ -151,6 +158,14 @@
     projectArchivePendingId: null,
     interactedProjects: [],
     issues: [],
+    issueDetail: null,
+    detailStatus: "idle",
+    requestSort: "recent",
+    pageCursors: [""],
+    nextCursor: null,
+    requestTotal: 0,
+    failedPage: null,
+    loadedPageUrl: "",
     comments: [],
     selectedProjectSlug: "",
     selectedIssueId: null,
@@ -273,6 +288,10 @@
   // Private, per-page drafts. A late request keeps its original draft object.
   const drafts = new Map();
   let issuesRequest = 0;
+  let detailRequest = 0;
+  let searchTimer;
+  let pageController;
+  let detailController;
   let pendingListRestore = null;
   let commentsRequest = 0;
   let voteRequest = 0;
@@ -496,7 +515,11 @@
 
   function applyRouteToState() {
     const route = parseRoute();
-    issuesRequest++;
+    cancelIssueSearch();
+    detailRequest++;
+    detailController?.abort();
+    state.issueDetail = null;
+    state.detailStatus = "idle";
     setStatus("");
     pendingListRestore = window.history?.state?.list || null;
     state.boardCopyStatus = "";
@@ -506,7 +529,8 @@
         state.ownerHandle === route.ownerHandle && state.selectedProjectSlug === route.projectSlug) {
       const list = root.querySelector('[data-list="requests"]');
       if (list?.clientHeight) {
-        pendingListRestore = { ...pendingListRestore, top: list.scrollTop, issueId: state.selectedIssueId };
+        pendingListRestore = { ...pendingListRestore, top: list.scrollTop,
+          issueId: state.selectedIssueId, pageCursors: state.pageCursors };
       }
     }
     state.isNewIssueOpen = false;
@@ -524,8 +548,16 @@
         state.isIssueDetailOpen = false;
         state.loadedCommentsIssueId = null;
       }
+      const slug = route.isProjectFormRoute ? "" : String(route.projectSlug || "");
+      if (state.selectedProjectSlug !== slug || state.ownerHandle !== nextOwnerHandle) {
+        state.issues = [];
+        state.requestsStatus = "idle";
+        state.hasRequests = false;
+      }
       state.ownerHandle = nextOwnerHandle;
-      state.selectedProjectSlug = route.isProjectFormRoute ? "" : String(route.projectSlug || "");
+      state.selectedProjectSlug = slug;
+      state.pageCursors = [""];
+      if (pendingListRestore?.kind !== "requests") state.nextCursor = null;
       state.selectedIssueId = route.issueId || null;
       state.isIssueDetailOpen = Boolean(route.issueId);
       if (route.issueId) {
@@ -534,8 +566,9 @@
         state.priorityFilter = "";
         state.searchQuery = "";
       } else if (pendingListRestore?.kind === "requests") {
-        const { typeFilter, statusFilter, priorityFilter, searchQuery } = pendingListRestore;
-        Object.assign(state, { typeFilter, statusFilter, priorityFilter, searchQuery });
+        const { typeFilter, statusFilter, priorityFilter, searchQuery, requestSort, pageCursors } = pendingListRestore;
+        Object.assign(state, { typeFilter, statusFilter, priorityFilter, searchQuery,
+          requestSort: requestSort || "recent", pageCursors: pageCursors || [""] });
       }
       state.view = route.isProjectFormRoute ? "newProject" : route.isProjectSpecRoute ? "productSpec" : route.isProjectSettingsRoute ? "projectSettings" : "issues";
       if (route.isProjectSettingsRoute) {
@@ -999,27 +1032,12 @@
 
   function getComputed() {
     const projectsById = new Map(state.projects.map((project) => [project.id, project]));
-    const selectedIssue = state.issues.find((issue) => issue.id === state.selectedIssueId) || null;
-    // Keep an aggregate list open while its detail pane uses the request's own project.
+    const selectedIssue = state.issueDetail?.id === state.selectedIssueId ? state.issueDetail : null;
+    const selectedRow = state.issues.find((row) => row.id === state.selectedIssueId);
+    // Aggregate boards stay open while their detail pane uses the request's own project.
     const selectedProject = state.view === "issues" && state.isIssueDetailOpen && !state.selectedProjectSlug
-      ? projectsById.get(selectedIssue?.project_id) || null
+      ? projectsById.get((selectedIssue || selectedRow)?.project_id) || null
       : state.projects.find((project) => project.slug === state.selectedProjectSlug) || null;
-    const query = state.searchQuery.trim().toLowerCase();
-    // A local edit can remove a row from the active filter while its detail stays open.
-    const matchingIssues = state.issues.filter((issue) =>
-      (!state.typeFilter || issue.issue_type === state.typeFilter) &&
-      (!state.priorityFilter || String(issue.priority) === state.priorityFilter) &&
-      (!state.statusFilter || (state.statusFilter === "active"
-        ? !["done", "closed", "declined"].includes(issue.status)
-        : issue.status === state.statusFilter)),
-    );
-    const filteredIssues = query
-      ? matchingIssues.filter((issue) => {
-          const title = String(issue.title || "").toLowerCase();
-          const description = String(issue.description || "").toLowerCase();
-          return title.includes(query) || description.includes(query);
-        })
-      : matchingIssues;
     const isOwnerViewer =
       state.isAuthenticated &&
       normalizeHandle(state.currentUserHandle) === normalizeHandle(state.ownerHandle);
@@ -1075,8 +1093,6 @@
       projectsById,
       needsFirstBoard: state.view === "issues" && !state.projects.length && state.projectsStatus === "ready" && isOwnerViewer,
       selectedProject,
-      filteredIssues,
-      totalMatches: matchingIssues.length,
       selectedIssue,
       isOwnerViewer,
       workspaceOwnerHandle,
@@ -1263,7 +1279,8 @@
   }
 
   function absoluteIssueDetailUrl(issueId) {
-    const issue = state.issues.find((item) => item.id === Number(issueId));
+    const issue = state.issueDetail?.id === Number(issueId) ? state.issueDetail
+      : state.issues.find((item) => item.id === Number(issueId));
     const project = state.projects.find((item) => item.id === issue?.project_id);
     return new URL(issueDetailUrl(state.ownerHandle, project?.slug || state.selectedProjectSlug, issueId), window.location.origin).href;
   }
@@ -1368,6 +1385,7 @@
     const { top, issueId, handle } = pendingListRestore;
     pendingListRestore = null;
     list.scrollTop = top;
+    if (!issueId && !handle) return;
     const row = issueId
       ? list.querySelector(`[data-id="${Number(issueId)}"]`)
       : [...list.querySelectorAll("[data-thread]")].find((item) => item.dataset.thread === messageThreadIdFromHandle(handle));
@@ -1418,7 +1436,11 @@
       state.isContactOpen || state.authMode || state.isPricingOpen || state.isDeleteModalOpen || state.isUpgradePlanOpen
     ));
 
-    root.innerHTML = isLandingRoute() ? renderLanding() : renderApplication(computed);
+    const board = requestBoardView(computed);
+    if (!board || !updateRequestBoard(board, computed)) {
+      root.innerHTML = isLandingRoute() ? renderLanding() : renderApplication(computed, board);
+    }
+    previousBoard = board;
     for (const panel of root.querySelectorAll("details[data-panel]")) {
       panel.open = expanded.has(panel.dataset.panel);
       if (panel.open && activeElement?.parentElement?.dataset?.panel === panel.dataset.panel && activeElement.tagName === "SUMMARY") {
@@ -1742,7 +1764,7 @@
       </dialog>`;
   }
 
-  function renderApplication(computed) {
+  function renderApplication(computed, board) {
     if (state.isRouteNotFound) {
       return renderNotFound();
     }
@@ -1758,7 +1780,7 @@
           <div class="flex-1 flex overflow-hidden">
             ${
               state.view === "issues"
-                ? renderIssuesView(computed)
+                ? renderIssuesView(computed, board)
                 : state.view === "messages"
                   ? renderMessagesView(computed)
                   : computed.isGlobalSettingsView
@@ -1791,7 +1813,7 @@
   }
 
   function renderAppHeader(computed) {
-    const selectedProject = computed.selectedProject;
+    const selectedProject = state.selectedProjectSlug ? computed.selectedProject : null;
     const messagesNavbarHandle = parseRoute().kind === "messages" ? normalizeHandle(parseRoute().selectedMessageHandle) : "";
     const projectFormUrl = state.ownerHandle ? `/${state.ownerHandle}/projects/new/` : "/projects/new/";
     const brandHref = currentUserWorkspaceUrl();
@@ -2103,25 +2125,77 @@
     </main>`;
   }
 
-  function renderIssuesView(computed) {
-    const empty = state.requestsStatus === "ready" && !state.hasRequests;
-    const failed = state.requestsStatus === "failed" || state.projectsStatus === "failed";
+  let previousBoard = null;
+
+  function requestBoardView(computed) {
+    if (state.view !== "issues" || isLandingRoute() || state.isRouteNotFound || state.projectsStatus === "failed") return null;
+    const open = state.isNewIssueOpen || state.isIssueDetailOpen;
+    if (!open && (computed.needsFirstBoard || (!state.hasRequests && !state.issues.length))) return null;
     const busy = state.requestsStatus === "loading";
-    const detail = state.isNewIssueOpen
-      ? renderNewIssuePane()
-      : state.isIssueDetailOpen && computed.selectedIssue ? renderIssueDetail(computed) : "";
-    if (!detail && !failed && (computed.needsFirstBoard || empty)) return renderBoardStart(computed);
-    if (!detail && (failed || (!state.issues.length && state.requestsStatus !== "ready"))) {
+    const failed = state.requestsStatus === "failed";
+    const total = state.requestTotal;
+    const start = (state.pageCursors.length - 1) * PAGE_SIZE;
+    const range = state.issues.length > 1 ? `${start + 1}–${start + state.issues.length}` : String(start + 1);
+    const count = total > PAGE_SIZE ? `${range} of ${total}` : `${total} request${total === 1 ? "" : "s"}`;
+    const counter = failed ? "Could not load requests." : busy ? "Loading requests…" : count;
+    // Only changes outside the two panes need a new application shell.
+    const shell = [
+      state.ownerHandle, state.selectedProjectSlug, state.projects, state.interactedProjects,
+      state.currentUserId, state.isAuthenticated, state.isInteractedProjectsLoading,
+      state.projectSidebarSectionsOpen.owned, state.projectSidebarSectionsOpen.interacted,
+      state.hasRequests, open ? "" : state.statusLine,
+    ];
+    const overlay = state.isProfileMenuOpen || state.authMode || state.isContactOpen ||
+      state.isUpgradePlanOpen || state.isDeleteModalOpen;
+    return {
+      open, busy, failed, counter, shell, overlay, rows: state.issues,
+      pane: renderRequestPane(computed),
+      previous: state.pageCursors.length > 1,
+      next: Boolean(state.nextCursor),
+    };
+  }
+
+  function renderRequestPane(computed) {
+    if (state.isNewIssueOpen) return renderNewIssuePane();
+    if (!state.isIssueDetailOpen) return state.issues.length
+      ? '<p class="m-auto text-sm text-[#4b5563]">Select a request to view details.</p>' : "";
+    if (computed.selectedIssue) return renderIssueDetail(computed);
+    const failed = state.detailStatus === "failed";
+    return `<div class="p-4 space-y-4">
+      <button type="button" data-action="back-to-request-list" class="secondary-action">${icon("chevron-left", 14)}Requests</button>
+      <p role="status" class="text-sm">${failed ? "Could not load this request." : "Loading request…"}</p>
+      ${failed ? '<button type="button" class="secondary-action" data-action="retry-detail">Try again</button>' : ""}
+    </div>`;
+  }
+
+  function renderRequestRows(computed, board) {
+    if (board.rows.length) {
+      return board.rows.map((issue) => renderIssueRow(issue, computed.projectsById.get(issue.project_id),
+        state.isIssueDetailOpen && state.selectedIssueId === issue.id)).join("");
+    }
+    if (board.failed || board.busy) return "";
+    return `<div class="p-5 text-sm text-center"><p>No matching requests.</p>
+      <button type="button" data-action="clear-filters" class="min-h-11 text-cyan-800 font-semibold">Clear filters</button></div>`;
+  }
+
+  function renderPageControls(board) {
+    if (board.failed) return '<button type="button" class="secondary-action" data-action="retry-page">Try again</button>';
+    if (!board.previous && !board.next) return "";
+    return `<button type="button" aria-label="Previous page" data-action="previous-page"${disabledAttr(!board.previous || board.busy)}>${icon("chevron-left", 18)}</button>
+      <button type="button" aria-label="Next page" data-action="next-page"${disabledAttr(!board.next || board.busy)}>${icon("chevron-right", 18)}</button>`;
+  }
+
+  function renderIssuesView(computed, board) {
+    if (!board) {
+      const failed = state.requestsStatus === "failed" || state.projectsStatus === "failed";
+      if (!failed && (computed.needsFirstBoard || state.requestsStatus === "ready")) return renderBoardStart(computed);
       return `<main class="board-start"><div class="start-content">
         <p role="status">${failed ? "Could not load the board." : "Loading board…"}</p>
         ${failed ? '<button type="button" class="secondary-action" data-action="retry-board">Try again</button>' : ""}
       </div></main>`;
     }
-    const count = computed.filteredIssues.length;
-    const total = computed.totalMatches;
-    const countText = state.searchQuery.trim() ? `${count} of ${total} requests` : `${count} request${count === 1 ? "" : "s"}`;
-    const list = empty ? "" : `
-      <section class="${detail ? "hidden lg:flex" : "flex"} issue-list-shell w-full lg:w-[380px] border-r border-[#e5e7eb] bg-white flex-col shrink-0">
+    const list = state.hasRequests || board.rows.length || board.failed ? `
+      <section class="issue-list-shell w-full lg:w-[380px] border-r border-[#e5e7eb] bg-white flex flex-col shrink-0">
         <div class="request-tools p-4 border-b border-[#e5e7eb] space-y-2">
           <div class="relative md:flex items-center justify-between gap-3">
             ${renderMobileProjects(computed)}
@@ -2129,27 +2203,65 @@
             <button type="button" data-action="open-new-issue" class="primary-action absolute right-0 top-0 md:static shrink-0">New Request</button>
           </div>
           <div class="relative">${icon("search", 16, "absolute left-3 top-1/2 -translate-y-1/2 text-[#6b7280]")}
-            <input aria-label="Search requests" data-bind="searchQuery" value="${escapeAttr(state.searchQuery)}" type="search" placeholder="Search requests" class="w-full pl-9 pr-3 py-2 border rounded-sm-ds text-sm">
+            <input aria-label="Search requests" data-bind="searchQuery" value="${escapeAttr(state.searchQuery)}" type="search" maxlength="200" placeholder="Search requests" class="w-full pl-9 pr-3 py-2 border rounded-sm-ds text-sm">
           </div>
           <div class="grid grid-cols-3 gap-2">
             <select data-bind="typeFilter" aria-label="Filter by type">${renderOptions(TYPE_OPTIONS, state.typeFilter)}</select>
             <select data-bind="statusFilter" aria-label="Filter by status">${renderOptions(STATUS_OPTIONS, state.statusFilter)}</select>
             <select data-bind="priorityFilter" aria-label="Filter by priority">${renderOptions(PRIORITY_OPTIONS, state.priorityFilter)}</select>
           </div>
-          <div class="flex items-center justify-between"><span role="status" class="text-xs text-[#4b5563]">${busy ? "Loading requests…" : escapeHtml(countText)}</span>
+          <div class="flex items-center justify-between gap-2">
+            <span data-request-count role="status" class="text-xs text-[#4b5563]">${escapeHtml(board.counter)}</span>
+            <select data-bind="requestSort" aria-label="Sort requests" class="request-sort">${renderOptions(SORT_OPTIONS, state.requestSort)}</select>
             <button type="button" data-action="reset-filters" class="px-2 text-xs font-semibold text-cyan-800">Reset</button>
           </div>
         </div>
-        <div data-list="requests" data-preserve-scroll="requests:${escapeAttr(state.ownerHandle)}:${escapeAttr(state.selectedProjectSlug)}" class="issue-list-scroll flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
-          ${count ? computed.filteredIssues.map((issue) => renderIssueRow(issue, computed.projectsById.get(issue.project_id), state.isIssueDetailOpen && computed.selectedIssue?.id === issue.id)).join("") :
-            busy ? "" : `<div class="p-5 text-sm text-center"><p>No matching requests.</p><button type="button" data-action="clear-filters" class="min-h-11 text-cyan-800 font-semibold">Clear filters</button></div>`}
+        <div data-list="requests" aria-busy="${board.busy}" data-preserve-scroll="requests:${escapeAttr(state.ownerHandle)}:${escapeAttr(state.selectedProjectSlug)}" class="issue-list-scroll flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
+          ${renderRequestRows(computed, board)}
         </div>
-      </section>`;
-    return `<div class="flex-1 flex overflow-hidden">
+        <nav data-request-pages aria-label="Request pages">${renderPageControls(board)}</nav>
+      </section>` : "";
+    return `<div data-request-board class="flex-1 flex overflow-hidden" data-pane-open="${board.open}">
       ${list}
-      ${detail ? `<main class="flex flex-1 min-w-0 bg-white flex-col overflow-hidden">${detail}</main>` :
-        count ? '<main class="hidden lg:flex flex-1 items-center justify-center bg-white text-sm text-[#4b5563]">Select a request to view details.</main>' : ""}
+      <main data-request-pane class="flex flex-1 min-w-0 bg-white flex-col overflow-hidden">${board.pane}</main>
     </div>`;
+  }
+
+  function updateRequestBoard(board, computed) {
+    const previous = previousBoard;
+    if (!previous || board.overlay || previous.overlay ||
+        board.shell.some((value, i) => value !== previous.shell[i])) return false;
+    const view = root.querySelectorAll("[data-request-board]")[0];
+    if (!view) return false;
+    const list = view.querySelector('[data-list="requests"]');
+    if (!list) return false;
+    view.dataset.paneOpen = String(board.open);
+    if (board.pane !== previous.pane) view.querySelector("[data-request-pane]").innerHTML = board.pane;
+    if (board.rows !== previous.rows || (!board.rows.length && board.counter !== previous.counter)) {
+      list.innerHTML = renderRequestRows(computed, board);
+    }
+    const current = list.querySelector('[aria-current="page"]');
+    const selected = state.isIssueDetailOpen ? list.querySelector(`[data-id="${Number(state.selectedIssueId)}"]`) : null;
+    if (current !== selected) {
+      current?.removeAttribute("aria-current");
+      selected?.setAttribute("aria-current", "page");
+    }
+    const votes = selected?.querySelector("[data-votes]");
+    if (votes && computed.selectedIssue) {
+      const count = String(computed.selectedIssue.upvotes_count || 0);
+      if (votes.textContent !== count) votes.textContent = count;
+    }
+    if (board.counter !== previous.counter) view.querySelector("[data-request-count]").textContent = board.counter;
+    if (board.busy !== previous.busy || board.previous !== previous.previous ||
+        board.next !== previous.next || board.failed !== previous.failed) {
+      list.setAttribute("aria-busy", String(board.busy));
+      view.querySelector("[data-request-pages]").innerHTML = renderPageControls(board);
+    }
+    for (const field of view.querySelectorAll(".request-tools [data-bind]")) {
+      const value = state[field.dataset.bind];
+      if (field.value !== value) field.value = value;
+    }
+    return true;
   }
 
   function renderIssueRow(issue, project, active) {
@@ -2159,14 +2271,14 @@
       ? `<span class="truncate text-xs font-medium text-[#4b5563]">${escapeHtml(project.name)}</span>`
       : "";
     return `
-      <a href="${escapeAttr(href)}" data-action="select-issue" data-id="${issue.id}"${active ? ' aria-current="page"' : ""} class="issue-list-item block w-full text-left p-4 transition-colors group focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-600 ${active ? "bg-cyan-50/50 border-l-4 border-[#06B6D4]" : "hover:bg-[#f9fafb] border-l-4 border-transparent"}">
+      <a href="${escapeAttr(href)}" data-action="select-issue" data-id="${issue.id}"${active ? ' aria-current="page"' : ""} class="issue-list-item block w-full text-left p-4 transition-colors group focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-600 hover:bg-[#f9fafb] border-l-4 border-transparent">
         <div class="flex items-center gap-2 mb-1"><span class="text-xs font-mono font-bold text-[#6b7280]">#${issue.id}</span>${source}<span class="ml-auto shrink-0 text-xs text-[#6b7280]">${formatRelativeDate(issue.created_at)}</span></div>
-        <h3 class="text-sm leading-tight mb-2 break-words ${active ? "font-semibold text-[#111827] group-hover:text-cyan-800" : "font-medium text-[#111827]"}">${escapeHtml(issue.title)}</h3>
+        <h3 class="text-sm leading-tight mb-2 break-words font-medium text-[#111827]">${escapeHtml(issue.title)}</h3>
         <div class="flex items-center gap-2 flex-wrap">
           <span class="px-1.5 py-0.5 bg-white border text-[11px] font-semibold rounded ${typeTone(issue.issue_type)}">${toReadableType(issue.issue_type)}</span>
           <span class="px-1.5 py-0.5 bg-white border text-[11px] font-semibold rounded ${priorityTone(issue.priority)}">${toReadablePriority(issue.priority)}</span>
           <span class="px-1.5 py-0.5 bg-white border text-[11px] font-semibold rounded ${statusTone(issue.status)}">${toReadableStatus(issue.status)}</span>
-          <div class="flex-1"></div><div class="flex items-center gap-1 text-[#6b7280]">${icon("thumbs-up", 14)}<span class="text-xs font-mono font-bold">${Number(issue.upvotes_count || 0)}</span></div>
+          <div class="flex-1"></div><div class="flex items-center gap-1 text-[#6b7280]">${icon("thumbs-up", 14)}<span data-votes class="text-xs font-mono font-bold">${Number(issue.upvotes_count || 0)}</span></div>
         </div>
       </a>`;
   }
@@ -2272,7 +2384,7 @@
           <div class="flex items-center justify-between">
             ${
               draft.feedback
-                ? `<span role="status" class="text-[10px] font-mono ${draft.tone === "error" ? "text-[#b91c1c]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>`
+                ? `<span data-draft-feedback role="status" class="text-[10px] font-mono ${draft.tone === "error" ? "text-[#b91c1c]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>`
                 : String(issue.status || "").toLowerCase() === "closed"
                   ? `<span class="text-[10px] font-mono text-[#b45309]">This item is closed. You can still post here but I suggest creating a new request.</span>`
                   : `<span class="text-[10px] font-mono text-[#d1d5db]">Markdown supported</span>`
@@ -2458,7 +2570,7 @@
     return `
       <textarea data-bind="messageComposerBody" data-draft="${escapeAttr(draft.key)}" aria-label="Message @${escapeAttr(computed.selectedMessageHandle)}" rows="3" placeholder="Message ${escapeAttr(getMessageThreadLabelById(state.selectedMessageThreadId))}..." class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none"${disabledAttr(draft.sending)}>${escapeHtml(draft.body)}</textarea>
       <div class="flex items-center justify-between gap-3">
-        ${draft.feedback ? `<span role="status" class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>` : `<span class="text-xs text-[#6b7280]">To @${escapeHtml(computed.selectedMessageHandle)}</span>`}
+        ${draft.feedback ? `<span data-draft-feedback role="status" class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>` : `<span class="text-xs text-[#6b7280]">To @${escapeHtml(computed.selectedMessageHandle)}</span>`}
         <button type="button" data-action="send-direct-message" data-draft="${escapeAttr(draft.key)}" class="px-4 py-1.5 bg-[#06B6D4] text-white text-xs font-bold rounded-sm-ds hover:bg-cyan-600 transition-colors disabled:opacity-45"${disabledAttr(draft.sending || !draft.body.trim())}>${draft.sending ? "Sending..." : "Send"}</button>
       </div>`;
   }
@@ -2874,7 +2986,7 @@
                 ? `<div class="space-y-3 mb-4"><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="contactSenderName">Name</label><input id="contactSenderName" data-bind="contactSenderName" autocomplete="name" data-field="senderName" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderName)}" type="text" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="contactSenderEmail">Email</label><input id="contactSenderEmail" data-bind="contactSenderEmail" autocomplete="email" data-field="senderEmail" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderEmail)}" type="email" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div></div>`
                 : ""
             }
-            <div class="space-y-3"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="contactBody">Your Message</label><textarea id="contactBody" data-bind="contactBody" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} rows="4" placeholder="How can we help?" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none">${escapeHtml(draft.body)}</textarea>${draft.feedback ? `<p class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</p>` : ""}</div>
+            <div class="space-y-3"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="contactBody">Your Message</label><textarea id="contactBody" data-bind="contactBody" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} rows="4" placeholder="How can we help?" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none">${escapeHtml(draft.body)}</textarea>${draft.feedback ? `<p data-draft-feedback class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</p>` : ""}</div>
           </div>
           <div class="bg-[#f9fafb] px-6 py-4 flex justify-end gap-3"><button type="button" data-action="close-contact" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="submit-contact" data-draft="${escapeAttr(draft.key)}" class="px-4 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all shadow-sm disabled:opacity-45"${disabledAttr(draft.sending)}>Send Message</button></div>
         </div>
@@ -3004,6 +3116,14 @@
   }
 
   function clearProjectContent() {
+    cancelIssueSearch();
+    detailRequest++;
+    detailController?.abort();
+    state.issueDetail = null;
+    state.pageCursors = [""];
+    state.nextCursor = null;
+    state.requestTotal = 0;
+    state.loadedPageUrl = "";
     state.issues = [];
     state.comments = [];
     state.selectedIssueId = null;
@@ -3103,10 +3223,12 @@
       state.isInteractedProjectsLoading = false;
       return;
     }
+    const owner = state.ownerHandle;
     state.isInteractedProjectsLoading = true;
     render();
     try {
-      const response = await fetch(`/api/owners/${encodeURIComponent(state.ownerHandle)}/interacted-projects`);
+      const response = await fetch(`/api/owners/${encodeURIComponent(owner)}/interacted-projects`);
+      if (owner !== state.ownerHandle) return;
       if (response.status === 404) {
         state.interactedProjects = [];
         state.isRouteNotFound = true;
@@ -3114,95 +3236,132 @@
         return;
       }
       const data = response.ok ? await response.json() : [];
-      state.interactedProjects = Array.isArray(data) ? data : [];
+      if (owner === state.ownerHandle) state.interactedProjects = Array.isArray(data) ? data : [];
     } catch {
-      state.interactedProjects = [];
+      if (owner === state.ownerHandle) state.interactedProjects = [];
     } finally {
-      state.isInteractedProjectsLoading = false;
-      render();
+      if (owner === state.ownerHandle) {
+        state.isInteractedProjectsLoading = false;
+        render();
+      }
     }
   }
 
-  async function refreshIssues() {
-    const request = ++issuesRequest;
-    if (!state.ownerHandle) {
-      state.issues = [];
-      return;
-    }
-    const params = new URLSearchParams();
-    if (state.selectedProjectSlug) {
-      params.set("project_slug", state.selectedProjectSlug);
-    }
-    if (state.typeFilter) {
-      params.set("issue_type", state.typeFilter);
-    }
-    if (state.statusFilter) {
-      params.set("status", state.statusFilter);
-    }
-    if (state.priorityFilter) {
-      params.set("priority", state.priorityFilter);
-    }
+  function cancelIssueSearch() {
+    issuesRequest++;
+    pageController?.abort();
+    if (searchTimer) window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+
+  function requestPageUrl(cursor) {
+    const params = new URLSearchParams({ limit: String(PAGE_SIZE), sort: state.requestSort });
+    if (state.selectedProjectSlug) params.set("project_slug", state.selectedProjectSlug);
+    if (state.typeFilter) params.set("issue_type", state.typeFilter);
+    if (state.statusFilter) params.set("status", state.statusFilter);
+    if (state.priorityFilter) params.set("priority", state.priorityFilter);
+    if (state.searchQuery.trim()) params.set("q", state.searchQuery.trim());
+    if (cursor) params.set("cursor", cursor);
+    return `/api/owners/${encodeURIComponent(state.ownerHandle)}/issue-summaries?${params}`;
+  }
+
+  async function refreshIssues({ cursors = [""], moveFocus = false } = {}) {
+    cancelIssueSearch();
+    if (!state.ownerHandle) return;
+    const request = issuesRequest;
+    const url = requestPageUrl(cursors.at(-1));
+    const preserveScroll = url === state.loadedPageUrl && !moveFocus;
+    const current = () => request === issuesRequest && state.view === "issues";
+    pageController = new AbortController();
     state.requestsStatus = "loading";
     state.boardCopyStatus = "";
     render();
-    const base = `/api/owners/${encodeURIComponent(state.ownerHandle)}/issues`;
-    const current = () => request === issuesRequest && state.view === "issues";
     try {
-      const response = await fetch(`${base}${params.size ? `?${params}` : ""}`);
+      const response = await fetch(url, { signal: pageController.signal });
       if (!current()) return;
       if (response.status === 404) {
         state.isRouteNotFound = true;
         render();
         return;
       }
-      if (!response.ok) throw new Error();
-      const data = await response.json();
-      if (!current()) return;
-      if (!Array.isArray(data)) throw new Error();
-      let hasRequests = data.length > 0;
-      // A board containing only completed requests is not a new board.
-      if (!hasRequests && (state.typeFilter || state.statusFilter || state.priorityFilter)) {
-        const probe = new URLSearchParams({ limit: "1" });
-        if (state.selectedProjectSlug) probe.set("project_slug", state.selectedProjectSlug);
-        const unfiltered = await fetch(`${base}?${probe}`);
-        if (!unfiltered.ok) throw new Error();
-        hasRequests = (await unfiltered.json()).length > 0;
+      if (response.status === 400 && cursors.length > 1) {
+        pendingListRestore = null;
+        return refreshIssues();
       }
+      if (!response.ok) throw new Error();
+      const page = await response.json();
       if (!current()) return;
-      state.issues = data;
-      state.hasRequests = hasRequests;
+      if (!Array.isArray(page.items)) throw new Error();
+      if (cursors.length > 1 && !page.items.length) {
+        // The last row may have been closed or moved while the detail was open.
+        pendingListRestore = null;
+        return refreshIssues();
+      }
+      state.loadedPageUrl = url;
+      state.issues = page.items;
+      state.pageCursors = cursors;
+      state.nextCursor = page.next_cursor;
+      state.requestTotal = page.total;
+      state.hasRequests = page.has_requests;
       state.requestsStatus = "ready";
+      state.failedPage = null;
     } catch {
       if (!current()) return;
+      state.failedPage = cursors;
       state.requestsStatus = "failed";
       render();
       return;
     }
-    const route = parseRoute();
-    const routeIssueId =
-      route.kind === "board" &&
-      normalizeHandle(route.ownerHandle) === normalizeHandle(state.ownerHandle) &&
-      String(route.projectSlug || "") === String(state.selectedProjectSlug || "")
-        ? route.issueId || null
-        : null;
-    if (routeIssueId) {
-      const routeIssue = state.issues.find((issue) => issue.id === routeIssueId) || null;
-      if (!routeIssue) {
-        state.selectedIssueId = null;
-        state.isIssueDetailOpen = false;
-        state.isRouteNotFound = true;
-        render();
-        return;
-      }
-      state.selectedIssueId = routeIssue.id;
-      state.isIssueDetailOpen = true;
-    } else if (!state.issues.some((issue) => issue.id === state.selectedIssueId)) {
-      state.selectedIssueId = null;
-      state.isIssueDetailOpen = false;
-    }
-    setStatus("");
     render();
+    const list = root.querySelector('[data-list="requests"]');
+    if (list && !preserveScroll && pendingListRestore?.kind !== "requests") {
+      list.scrollTop = 0;
+      if (moveFocus) list.querySelector('[data-action="select-issue"]')?.focus({ preventScroll: true });
+    }
     restoreList("requests");
+    if (!state.isIssueDetailOpen && !state.isNewIssueOpen && parseRoute().kind === "board" &&
+        (moveFocus || window.history.state?.list?.kind === "requests")) {
+      rememberList("requests", requestListPosition());
+    }
+  }
+
+  function requestListPosition() {
+    const { typeFilter, statusFilter, priorityFilter, searchQuery, requestSort, pageCursors } = state;
+    return { typeFilter, statusFilter, priorityFilter, searchQuery, requestSort, pageCursors };
+  }
+
+  async function refreshIssueDetail(issueId) {
+    const request = ++detailRequest;
+    detailController?.abort();
+    detailController = new AbortController();
+    const current = () => request === detailRequest && state.view === "issues" &&
+      state.selectedIssueId === issueId && state.isIssueDetailOpen;
+    state.issueDetail = null;
+    state.detailStatus = "loading";
+    render();
+    try {
+      const response = await fetch(`/api/issues/${issueId}`, { signal: detailController.signal });
+      if (!current()) return;
+      if (response.status === 404) {
+        state.isRouteNotFound = true;
+      } else {
+        if (!response.ok) throw new Error();
+        const issue = await response.json();
+        if (!current()) return;
+        const board = state.projects.find((project) => project.id === issue.project_id);
+        if (issue.id !== issueId || !board || board.owner_handle !== state.ownerHandle ||
+            board.slug !== parseRoute().projectSlug) {
+          state.isRouteNotFound = true;
+        } else {
+          state.issueDetail = issue;
+          state.detailStatus = "ready";
+        }
+      }
+    } catch {
+      if (!current()) return;
+      state.detailStatus = "failed";
+    }
+    render();
   }
 
   async function refreshComments(issueId) {
@@ -3502,18 +3661,21 @@
     };
   }
 
-  function openIssueDetailAndHistory(issueId) {
+  function openIssueDetailAndHistory(issueId, created = null) {
     const normalizedIssueId = Number(issueId);
-    const issue = state.issues.find((item) => item.id === normalizedIssueId);
+    const issue = created || state.issues.find((item) => item.id === normalizedIssueId);
     const project = state.projects.find((item) => item.id === issue?.project_id);
     if (!project || project.owner_handle !== state.ownerHandle ||
         (state.selectedProjectSlug && project.slug !== state.selectedProjectSlug)) return;
+    if (searchTimer) {
+      cancelIssueSearch();
+      state.searchQuery = new URL(state.loadedPageUrl, window.location.origin).searchParams.get("q") || "";
+    }
     const currentRoute = parseRoute();
     const nextUrl = issueDetailUrl(project.owner_handle, project.slug, normalizedIssueId);
     const openedFromBoard = Boolean(window.history.state?.fromBoard || (currentRoute.kind === "board" && !currentRoute.issueId));
     if (!currentRoute.issueId) {
-      const { typeFilter, statusFilter, priorityFilter, searchQuery } = state;
-      rememberList("requests", { typeFilter, statusFilter, priorityFilter, searchQuery, issueId: issue.id });
+      rememberList("requests", { ...requestListPosition(), issueId: issue.id });
     }
     pendingListRestore = null;
     state.selectedIssueId = normalizedIssueId;
@@ -3523,23 +3685,33 @@
       const method = currentRoute.kind === "board" && currentRoute.issueId ? "replaceState" : "pushState";
       window.history[method]({ slug: project.slug, issueId: normalizedIssueId, fromBoard: openedFromBoard }, "", nextUrl);
     }
-    render();
+    if (created) {
+      detailRequest++;
+      state.issueDetail = created;
+      state.detailStatus = "ready";
+      render();
+    } else {
+      refreshIssueDetail(normalizedIssueId);
+    }
     if (window.matchMedia("(max-width: 1023px)").matches) {
       root.querySelector('[data-action="back-to-request-list"]')?.focus({ preventScroll: true });
     }
   }
 
   function closeIssueDetailAndHistory({ useBrowserBack = false } = {}) {
+    if (useBrowserBack && window.history.state?.fromBoard) {
+      window.history.back();
+      return;
+    }
+    detailRequest++;
+    detailController?.abort();
+    state.issueDetail = null;
     state.selectedIssueId = null;
     state.isIssueDetailOpen = false;
     state.isNewIssueOpen = false;
     const nextUrl = boardUrl(state.selectedProjectSlug);
     if (window.location.pathname === nextUrl) {
       render();
-      return;
-    }
-    if (useBrowserBack && window.history.state?.fromBoard) {
-      window.history.back();
       return;
     }
     window.history.replaceState({ slug: state.selectedProjectSlug }, "", nextUrl);
@@ -3549,7 +3721,11 @@
   function setProjectSlugAndHistory(slug) {
     setStatus("");
     state.view = "issues";
-    if (slug !== state.selectedProjectSlug) state.issues = [];
+    if (slug !== state.selectedProjectSlug) {
+      state.issues = [];
+      state.hasRequests = false;
+      state.requestsStatus = "idle";
+    }
     state.fieldError = "";
     state.selectedProjectSlug = slug;
     state.selectedIssueId = null;
@@ -3710,7 +3886,11 @@
         return null;
       }
       const updated = responsePayload;
-      state.issues = state.issues.map((issue) => (issue.id === updated.id ? updated : issue));
+      if (current()) state.issueDetail = updated;
+      // A status, priority or title edit may move a row out of the active filter.
+      if (state.view === "issues" && state.projects.some((project) => project.id === updated.project_id)) {
+        refreshIssues({ cursors: state.pageCursors });
+      }
       if (Object.prototype.hasOwnProperty.call(payload, "status")) {
         refreshProjects().catch(() => {});
       }
@@ -3740,8 +3920,10 @@
       if (!current()) return;
       if (!response.ok || data.issue_id !== issueId) throw new Error();
       state.vote = data;
-      state.issues = state.issues.map((issue) => issue.id === issueId
-        ? { ...issue, upvotes_count: data.upvotes_count } : issue);
+      if (state.issueDetail?.id === issueId) state.issueDetail.upvotes_count = data.upvotes_count;
+      const row = state.issues.find((item) => item.id === issueId);
+      if (row) row.upvotes_count = data.upvotes_count;
+      if (toggle && state.requestSort === "votes") refreshIssues({ cursors: state.pageCursors });
       if (toggle) setStatus(data.upvoted ? "Upvoted." : "Upvote removed.");
     } catch {
       if (current()) {
@@ -3820,9 +4002,9 @@
     if (draft.key !== key) return;
     const comment = await sendDraft(draft, `/api/issues/${issueId}/comments`, {}, "Comment posted.");
     if (!comment || drafts.get(key) !== draft) return;
-    state.issues = state.issues.map((issue) =>
-      issue.id === issueId ? { ...issue, comments_count: Number(issue.comments_count || 0) + 1 } : issue,
-    );
+    if (state.issueDetail?.id === issueId) {
+      state.issueDetail.comments_count = Number(state.issueDetail.comments_count || 0) + 1;
+    }
     if (state.loadedCommentsIssueId === issueId) {
       if (!state.comments.some((item) => item.id === comment.id)) state.comments.push(comment);
       render();
@@ -3962,7 +4144,7 @@
       if (state.view !== "issues" || state.isIssueDetailOpen || state.isNewIssueOpen) return;
       const list = root.querySelector('[data-list="requests"]');
       if (list) list.scrollTop = 0;
-      openIssueDetailAndHistory(data.id);
+      openIssueDetailAndHistory(data.id, data);
       setStatus("Request created.");
     } catch {
       state.newIssueFeedback = "Creation unconfirmed. Check the board before trying again.";
@@ -4386,8 +4568,9 @@
         setStatus(detailFromPayload(payload, "Scope assessment could not be retried."), true);
         return;
       }
+      if (state.selectedIssueId !== issue.id) return;
       state.scopeAssessment = payload;
-      await refreshIssues();
+      await Promise.all([refreshIssues({ cursors: state.pageCursors }), refreshIssueDetail(issue.id)]);
     } catch {
       setStatus("Scope assessment could not be retried.", true);
     } finally {
@@ -4510,13 +4693,31 @@
       draft[field] = target.value;
       draft.feedback = "";
       draft.tone = "";
-      render();
+      const composer = target.closest?.(".reply-composer, dialog");
+      const send = composer?.querySelector('[data-action="post-comment"], [data-action="send-direct-message"]');
+      if (send) send.disabled = !draft.body.trim();
+      composer?.querySelector("[data-draft-feedback]")?.remove();
       return;
     }
     if (!bind || !(bind in state)) {
       return;
     }
+    if (event.type === "change" && target.value === state[bind] && target.type !== "checkbox") return;
     state[bind] = target.type === "checkbox" ? target.checked : target.value;
+    if (bind === "commentEditDraft") {
+      const save = root.querySelector('[data-action="save-comment-edit"]');
+      if (save) save.disabled = !target.value.trim();
+      return;
+    }
+    if (bind === "searchQuery") {
+      cancelIssueSearch();
+      if (event.isComposing) return;
+      searchTimer = window.setTimeout(() => {
+        if (state.isIssueDetailOpen) closeIssueDetailAndHistory();
+        refreshIssues();
+      }, 250);
+      return;
+    }
     if (state.fieldError === bind && String(target.value).trim()) {
       state.fieldError = "";
       if (bind === "projectNameDraft") state.newProjectFeedback = "";
@@ -4533,12 +4734,9 @@
       target.form?.querySelector('[role="status"]')?.remove();
       return;
     }
-    if (["typeFilter", "statusFilter", "priorityFilter"].includes(bind)) {
-      closeIssueDetailAndHistory();
-      refreshIssues().catch(() => {
-        setStatus("Requests could not be loaded.", true);
-        render();
-      });
+    if (["typeFilter", "statusFilter", "priorityFilter", "requestSort"].includes(bind)) {
+      if (state.isIssueDetailOpen) closeIssueDetailAndHistory();
+      refreshIssues();
       return;
     }
     render();
@@ -4679,6 +4877,12 @@
     }
     applyRouteToState();
     render();
+    // The current tab still has this exact page when returning from a detail.
+    if (pendingListRestore?.kind === "requests" && state.view === "issues" &&
+        state.requestsStatus === "ready" && state.loadedPageUrl === requestPageUrl(state.pageCursors.at(-1))) {
+      restoreList("requests");
+      return;
+    }
     try {
       await runRouteLoads();
     } catch {
@@ -4824,6 +5028,22 @@
         });
         break;
       }
+      case "next-page":
+        if (state.nextCursor && state.requestsStatus !== "loading") {
+          refreshIssues({ cursors: [...state.pageCursors, state.nextCursor], moveFocus: true });
+        }
+        break;
+      case "previous-page":
+        if (state.pageCursors.length > 1 && state.requestsStatus !== "loading") {
+          refreshIssues({ cursors: state.pageCursors.slice(0, -1), moveFocus: true });
+        }
+        break;
+      case "retry-page":
+        refreshIssues({ cursors: state.failedPage || state.pageCursors, moveFocus: true });
+        break;
+      case "retry-detail":
+        refreshIssueDetail(state.selectedIssueId);
+        break;
       case "retry-board":
         handleRouteChange();
         break;
@@ -4831,6 +5051,7 @@
       case "reset-filters":
         state.typeFilter = "";
         state.statusFilter = action === "clear-filters" ? "" : "active";
+        if (action === "reset-filters") state.requestSort = "recent";
         state.priorityFilter = "";
         state.searchQuery = "";
         closeIssueDetailAndHistory();
@@ -5105,19 +5326,22 @@
       return;
     }
     if (route.kind === "board") {
+      const before = window.location.pathname;
+      const interactions = refreshInteractedProjects();
       await refreshProjects();
-      if (!state.isRouteNotFound) {
-        await refreshInteractedProjects();
-      }
-      if (!state.isRouteNotFound && state.view === "issues") {
-        if (state.projectsStatus === "failed") return;
+      if (window.location.pathname !== before || state.isRouteNotFound || state.projectsStatus === "failed") return;
+      if (state.view === "issues") {
         if (!state.projects.length) {
           state.hasRequests = false;
           state.requestsStatus = "ready";
           render();
           return;
         }
-        await refreshIssues();
+        await Promise.all([
+          refreshIssues({ cursors: state.pageCursors }),
+          route.issueId ? refreshIssueDetail(route.issueId) : null,
+          interactions,
+        ]);
       } else if (!state.isRouteNotFound && state.view === "productSpec") {
         await refreshProjectSpec();
       } else if (!state.isRouteNotFound && state.view === "projectSettings") {

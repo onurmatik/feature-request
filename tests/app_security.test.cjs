@@ -7,6 +7,9 @@ const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "../projects/static/projects/app.js"), "utf8");
 const response = (data, ok = true) => ({ ok, json: async () => data });
+const page = (items, options = {}) => response({
+  items, total: items.length, has_requests: items.length > 0, next_cursor: null, ...options,
+});
 
 function app(path, fetch) {
   const root = {
@@ -17,7 +20,7 @@ function app(path, fetch) {
     __FR_BOOTSTRAP__: { isAuthenticated: true, currentUserHandle: "viewer", user_id: 42, linkLifetimeSeconds: 1800 },
     addEventListener() {},
     setInterval: () => 1,
-    clearInterval() {},
+    clearInterval() {}, setTimeout, clearTimeout,
     location: new URL(path, "https://example.test"),
     matchMedia: () => ({ matches: false }),
     confirm: () => false,
@@ -52,9 +55,9 @@ function app(path, fetch) {
       state, render, getComputed, handleInput, draftFor, handlePostComment,
       handleSendDirectMessage, refreshComments, refreshApiTokens, changeToken,
       handleCopyAgentPromptFromSettings, handleCopyProjectAgentPrompt, removeLegacyAgentSecrets,
-      applyRouteToState, handleAction, refreshIssues, absoluteIssueDetailUrl, handleSubmitNewIssue,
+      applyRouteToState, handleAction, refreshIssues, refreshIssueDetail, absoluteIssueDetailUrl, handleSubmitNewIssue,
       refreshMessages, buildIssueAgentPromptText, sendAuthLink, selectPlan, handleUpvote,
-    };`), { window, document, navigator, fetch, URL, URLSearchParams });
+    };`), { window, document, navigator, fetch, URL, URLSearchParams, AbortController });
   return { ...api, root, window, copied };
 }
 
@@ -105,7 +108,7 @@ test("a guest vote retains the request URL without submitting a vote", async () 
 
 test("first board, empty board and a board with only filtered requests have distinct actions", async () => {
   let existing = false;
-  const ui = app("/viewer/", async url => response(existing && url.includes("limit=1") ? [issues[0]] : []));
+  const ui = app("/viewer/", async () => page([], { has_requests: existing }));
   ui.state.projectsStatus = "ready";
   ui.render();
   assert.equal(ui.root.innerHTML.match(/data-action="open-project-form"/g)?.length, 1);
@@ -140,8 +143,84 @@ test("one form connects the invalid request title to the error until it is corre
   assert.doesNotMatch(ui.root.innerHTML, /newIssueTitle-error|Enter a title/);
 });
 
+test("board pages use server search, retain description-only hits and discard late results", async () => {
+  const requests = [];
+  const ui = app("/mira/tempo/", (url, options) => new Promise(resolve => {
+    requests.push({ params: new URL(url, ui.window.location).searchParams, signal: options.signal, resolve });
+  }));
+  ui.state.projects = projects;
+  const first = ui.refreshIssues();
+  ui.state.searchQuery = "only in the description";
+  ui.state.requestSort = "votes";
+  const second = ui.refreshIssues();
+  assert.equal(requests[0].signal.aborted, true);
+  const params = requests[1].params;
+  assert.equal(params.get("project_slug"), "tempo");
+  assert.equal(params.get("limit"), "25");
+  assert.equal(params.get("sort"), "votes");
+  assert.equal(params.get("q"), "only in the description");
+  requests[1].resolve(page([issues[0]], { total: 26, next_cursor: "next" }));
+  await second;
+  requests[0].resolve(page([issues[1]]));
+  await first;
+  assert.match(ui.root.innerHTML, /Export 14/);
+  assert.doesNotMatch(ui.root.innerHTML, /Export 15/);
+  assert.equal(ui.state.nextCursor, "next");
+  const next = ui.refreshIssues({ cursors: ["", "next"] });
+  assert.equal(requests[2].params.get("cursor"), "next");
+  requests[2].resolve(page([{ ...issues[0], id: 27, title: "Last row" }], { total: 26 }));
+  await next;
+  assert.match(ui.root.innerHTML, /26 of 26/);
+  assert.doesNotMatch(ui.root.innerHTML, /Export 14/);
+  assert.equal(ui.state.nextCursor, null);
+});
+
+test("a direct link outside the page gets its own detail and checks the project", async () => {
+  const path = "/mira/tempo/issues/95/";
+  const issue = { ...issues[0], id: 95, title: "Old request", description: "Full text", status: "done" };
+  const ui = app(path, async url => {
+    if (url === "/api/issues/95") return response(issue);
+    if (url.includes("issue-summaries")) return page(issues);
+    return response([], false);
+  });
+  ui.state.projects = projects;
+  await Promise.all([ui.refreshIssues(), ui.refreshIssueDetail(95)]);
+  assert.equal(ui.getComputed().selectedIssue.id, 95);
+  assert.equal(ui.state.issues.length, 2);
+  assert.match(ui.root.innerHTML, /Full text/);
+  assert.equal(ui.state.isRouteNotFound, false);
+  const wrong = app(path, async () => response({ ...issue, project_id: 2 }));
+  wrong.state.projects = projects;
+  await wrong.refreshIssueDetail(95);
+  assert.equal(wrong.state.isRouteNotFound, true);
+  assert.doesNotMatch(wrong.root.innerHTML, /Full text/);
+});
+
+test("late details cannot replace a newer selection or its comment composer", async () => {
+  let finish;
+  const ui = app("/mira/tempo/issues/14/", async url => {
+    if (url === "/api/issues/14") return new Promise(resolve => { finish = resolve; });
+    if (url === "/api/issues/15") return response({ ...issues[1], project_id: 1 });
+    return response([], false);
+  });
+  ui.state.projects = projects;
+  const old = ui.refreshIssueDetail(14);
+  ui.state.selectedIssueId = 15;
+  await ui.refreshIssueDetail(15);
+  finish(response(issues[0]));
+  await old;
+  assert.equal(ui.getComputed().selectedIssue.id, 15);
+  assert.match(ui.root.innerHTML, /Comment on request #15/);
+  const draft = ui.draftFor("comment", 15);
+  let rendered = 0;
+  Object.defineProperty(ui.root, "innerHTML", { set() { rendered++; } });
+  type(ui, draft, "Draft");
+  assert.equal(draft.body, "Draft");
+  assert.equal(rendered, 0);
+});
+
 test("All Projects links use each request's project and Back restores the latest row and filters", async () => {
-  const ui = app("/mira/", async url => response(url.startsWith("/api/owners/mira/issues") ? issues : []));
+  const ui = app("/mira/", async url => url.startsWith("/api/owners/mira/issue-summaries") ? page(issues) : response([]));
   let focused;
   const list = {
     scrollTop: 520, clientHeight: 300,
@@ -183,7 +262,7 @@ test("All Projects requires an explicit destination before posting a request", a
       return response(issues[1]);
     }
     if (url === "/api/owners/mira/projects") return response(projects);
-    if (url.startsWith("/api/owners/mira/issues")) return response(issues);
+    if (url.startsWith("/api/owners/mira/issue-summaries")) return page(issues);
     return response([]);
   });
   ui.state.projects = projects;
@@ -280,10 +359,13 @@ test("late comments and scope assessments cannot change a different issue", asyn
     return Promise.resolve(response([], !url.includes("scope-assessment")));
   });
   ui.state.issues = [13, 14].map(id => ({ id, title: "Request " + id, author_id: 1, status: "open" }));
+  ui.state.issueDetail = ui.state.issues[1];
+  ui.render();
   const original = ui.draftFor("comment", 14);
   type(ui, original, "On 14");
   const pending = ui.handlePostComment(original.key);
   ui.state.selectedIssueId = 13;
+  ui.state.issueDetail = ui.state.issues[0];
   ui.render();
   assert.doesNotMatch(ui.root.innerHTML, /On 14/);
   const next = ui.draftFor("comment", 13);

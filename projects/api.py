@@ -1,7 +1,9 @@
+import json
 import logging
 import re
 import secrets
 import ssl
+from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Optional
 from uuid import UUID
@@ -12,11 +14,12 @@ from html import escape
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core import signing
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.core.validators import URLValidator
 from django.db import transaction
-from django.db.models import Count, F, Max, Q
+from django.db.models import Count, F, Max, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
@@ -79,6 +82,7 @@ from .services import (
     evaluate_request_scope,
     fallback_embed_title,
     generate_spec_change_proposal,
+    latest_issue_comment,
     link_delivery_resource,
     link_duplicate_resource,
     moderate_board_content,
@@ -86,6 +90,7 @@ from .services import (
     project_to_dict as _shared_project_to_dict,
     project_spec_to_dict,
     record_scope_assessment,
+    related_issue_count,
     resolve_spec_change_proposal_resource,
     save_project_spec_resource,
     scope_assessment_to_dict,
@@ -210,6 +215,24 @@ class IssueUpdateIn(Schema):
     priority: Optional[int] = None
     public_reason: Optional[str] = None
     scope_assessment_id: Optional[int] = None
+
+
+class IssueSummaryOut(Schema):
+    id: int
+    project_id: int
+    title: str
+    issue_type: str
+    priority: int
+    status: str
+    upvotes_count: int
+    created_at: str
+
+
+class IssuePageOut(Schema):
+    items: list[IssueSummaryOut]
+    total: int
+    next_cursor: Optional[str]
+    has_requests: bool
 
 
 class IssueOut(Schema):
@@ -868,12 +891,8 @@ def _project_to_dict(project: Project):
 
 
 def _annotate_open_issues_count(queryset):
-    return queryset.annotate(
-        open_issues_count=Count(
-            "issues",
-            filter=Q(issues__status=Issue.Status.OPEN),
-            distinct=True,
-        )
+    return queryset.defer("spec__content").annotate(
+        open_issues_count=Count("issues", filter=Q(issues__status=Issue.Status.OPEN))
     )
 
 
@@ -1068,16 +1087,6 @@ def _get_project(owner_handle: str, project_slug: str):
 def _get_owner(owner_handle: str):
     User = get_user_model()
     return get_object_or_404(User, handle=owner_handle.lower())
-
-
-def _get_annotated_issue_queryset():
-    return Issue.objects.filter(project__archived_at__isnull=True).select_related("project", "author", "duplicate_of").annotate(
-        upvotes_count=Count("upvotes", distinct=True),
-        comments_count=Count("comments", distinct=True),
-        delivery_artifacts_count=Count("delivery_artifacts", distinct=True),
-        _last_comment_at=Coalesce(Max("comments__updated_at"), F("created_at")),
-        _last_event_at=Max("events__created_at"),
-    )
 
 
 # Adapter-compatible private names now resolve to the shared domain projections.
@@ -1329,29 +1338,28 @@ def _project_latest_interaction_at(project):
 @router.get("/owners/{owner_handle}/interacted-projects", response=list[ProjectOut])
 def list_owner_interacted_projects(request, owner_handle: str):
     owner = _get_owner(owner_handle)
+    authored = Issue.objects.filter(author=owner)
+    comments = IssueComment.objects.filter(author=owner)
+    votes = IssueUpvote.objects.filter(user=owner)
+    interacted = authored.order_by().values("project_id").union(
+        comments.order_by().values("issue__project_id"),
+        votes.order_by().values("issue__project_id"),
+        all=True,
+    )
+
+    def latest(queryset):
+        return Subquery(queryset.order_by("-created_at").values("created_at")[:1])
+
     projects = _annotate_open_issues_count(
         Project.objects.active().select_related("owner", "spec")
         .exclude(owner=owner)
-        .filter(
-            Q(issues__author=owner)
-            | Q(issues__comments__author=owner)
-            | Q(issues__upvotes__user=owner)
-        )
+        .filter(pk__in=interacted)
         .annotate(
-            _last_authored_issue_at=Max(
-                "issues__created_at",
-                filter=Q(issues__author=owner),
-            ),
-            _last_comment_at=Max(
-                "issues__comments__created_at",
-                filter=Q(issues__comments__author=owner),
-            ),
-            _last_upvote_at=Max(
-                "issues__upvotes__created_at",
-                filter=Q(issues__upvotes__user=owner),
-            ),
+            _last_authored_issue_at=latest(authored.filter(project=OuterRef("pk"))),
+            _last_comment_at=latest(comments.filter(issue__project=OuterRef("pk"))),
+            _last_upvote_at=latest(votes.filter(issue__project=OuterRef("pk"))),
         )
-    ).distinct()
+    )
     ordered_projects = sorted(
         projects,
         key=lambda project: (_project_latest_interaction_at(project), project.created_at, project.id),
@@ -1371,6 +1379,29 @@ def list_featured_public_projects(request, limit: int = 3):
     return [_featured_project_to_dict(project) for project in projects]
 
 
+def _owner_boards(owner_handle, project_slug):
+    owner = _get_owner(owner_handle)
+    visible_projects = Project.objects.active().filter(owner=owner)
+    if project_slug:
+        visible_projects = visible_projects.filter(slug=project_slug)
+        if not visible_projects.exists():
+            raise HttpError(404, "Project not found.")
+
+    return visible_projects
+
+
+def _filter_issue_list(queryset, issue_type, status, priority):
+    if issue_type:
+        _validate_issue_type(issue_type)
+        queryset = queryset.filter(issue_type=issue_type)
+    queryset = _filter_issues_by_status(queryset, status)
+    if priority is not None:
+        _validate_priority(priority)
+        queryset = queryset.filter(priority=priority)
+
+    return queryset
+
+
 @router.get("/owners/{owner_handle}/issues", response=list[IssueOut])
 def list_owner_issues(
     request,
@@ -1381,28 +1412,94 @@ def list_owner_issues(
     priority: Optional[int] = None,
     limit: Optional[int] = None,
 ):
-    owner = _get_owner(owner_handle)
-    visible_projects = Project.objects.active().filter(owner=owner)
-    if project_slug:
-        visible_projects = visible_projects.filter(slug=project_slug)
-        if not visible_projects.exists():
-            raise HttpError(404, "Project not found.")
-
-    queryset = _get_annotated_issue_queryset().filter(project__in=visible_projects)
-
-    if issue_type:
-        _validate_issue_type(issue_type)
-        queryset = queryset.filter(issue_type=issue_type)
-    queryset = _filter_issues_by_status(queryset, status)
-    if priority is not None:
-        _validate_priority(priority)
-        queryset = queryset.filter(priority=priority)
-
+    boards = _owner_boards(owner_handle, project_slug)
+    queryset = _filter_issue_list(
+        _get_annotated_issue_queryset().filter(project__in=boards), issue_type, status, priority
+    )
     ordered_query = _limit_issues(
         queryset.order_by("-_last_comment_at", "-created_at", "-id"),
         limit,
     )
     return [_issue_to_dict(issue) for issue in ordered_query]
+
+
+def _after_issue_cursor(cursor, salt, rank):
+    try:
+        position = signing.loads(cursor, salt=salt)
+    except signing.BadSignature as exc:
+        raise HttpError(400, "Invalid cursor for these filters.") from exc
+    created = datetime.fromisoformat(position["created_at"])
+    older = Q(created_at__lt=created) | Q(created_at=created, pk__lt=position["id"])
+    if not rank:
+        return older
+    value = position[rank]
+    if rank == "_last_comment_at":
+        value = datetime.fromisoformat(value)
+    return Q(**{f"{rank}__lt": value}) | (Q(**{rank: value}) & older)
+
+
+@router.get("/owners/{owner_handle}/issue-summaries", response=IssuePageOut)
+def list_issue_summaries(
+    request,
+    owner_handle: str,
+    project_slug: Optional[str] = None,
+    issue_type: Optional[str] = None,
+    status: Optional[str] = None,
+    priority: Optional[int] = None,
+    q: str = "",
+    sort: str = "recent",
+    limit: int = 25,
+    cursor: Optional[str] = None,
+):
+    _validate_limit(limit, maximum=50)
+    q = q.strip()
+    if len(q) > 200 or sort not in {"recent", "newest", "votes"}:
+        raise HttpError(400, "Use a search up to 200 characters and a valid sort order.")
+    boards = _owner_boards(owner_handle, project_slug)
+    base = Issue.objects.filter(project__in=boards)
+    matches = _filter_issue_list(base, issue_type, status, priority)
+    if q:
+        search = Q(title__icontains=q) | Q(description__icontains=q)
+        if re.fullmatch(r"#\d{1,18}", q):
+            search |= Q(pk=int(q[1:]))
+        matches = matches.filter(search)
+
+    # Bind a position to one board, search and sort. A timestamp alone is not unique.
+    salt = "board-page-v1:" + json.dumps(
+        [owner_handle.lower(), project_slug, issue_type, status, priority, q, sort]
+    )
+    rows = matches.annotate(upvotes_count=related_issue_count(IssueUpvote))
+    fields = ["id", "project_id", "title", "issue_type", "priority", "status", "created_at", "upvotes_count"]
+    rank = None
+    if sort == "recent":
+        rank = "_last_comment_at"
+        rows = rows.annotate(_last_comment_at=latest_issue_comment())
+        fields.append(rank)
+    elif sort == "votes":
+        rank = "upvotes_count"
+    if cursor:
+        rows = rows.filter(_after_issue_cursor(cursor, salt, rank))
+    order = ([f"-{rank}"] if rank else []) + ["-created_at", "-id"]
+    page = list(rows.order_by(*order).values(*fields)[: limit + 1])
+    more = len(page) > limit
+    total = matches.count() if more or cursor else len(page)
+    page = page[:limit]
+    for row in page:
+        row["created_at"] = row["created_at"].isoformat()
+    next_cursor = None
+    if more:
+        last = page[-1]
+        position = {"id": last["id"], "created_at": last["created_at"]}
+        if rank:
+            position[rank] = last[rank].isoformat() if rank == "_last_comment_at" else last[rank]
+        next_cursor = signing.dumps(position, salt=salt)
+    filtered = bool(q or issue_type or status or priority is not None)
+    return {
+        "items": page,
+        "next_cursor": next_cursor,
+        "total": total,
+        "has_requests": bool(total) or (filtered and base.exists()),
+    }
 
 
 @router.get(
@@ -1419,16 +1516,9 @@ def list_project_issues(
     limit: Optional[int] = None,
 ):
     project = _get_project(owner_handle, project_slug)
-    queryset = _get_annotated_issue_queryset().filter(project=project)
-
-    if issue_type:
-        _validate_issue_type(issue_type)
-        queryset = queryset.filter(issue_type=issue_type)
-    queryset = _filter_issues_by_status(queryset, status)
-    if priority is not None:
-        _validate_priority(priority)
-        queryset = queryset.filter(priority=priority)
-
+    queryset = _filter_issue_list(
+        _get_annotated_issue_queryset().filter(project=project), issue_type, status, priority
+    )
     return [_issue_to_dict(issue) for issue in _limit_issues(queryset, limit)]
 
 
