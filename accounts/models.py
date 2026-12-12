@@ -168,7 +168,7 @@ class ApiToken(models.Model):
         cls,
         user,
         name: str = "",
-        can_write: bool = True,
+        can_write: bool = False,
         is_agent: bool = False,
     ):
         raw_token = cls._generate_raw_token()
@@ -185,57 +185,18 @@ class ApiToken(models.Model):
 
     @classmethod
     def resolve_active_agent(cls, user):
-        tokens = list(
-            cls.objects.filter(
-                user=user,
-                is_agent=True,
-                revoked_at__isnull=True,
-            ).order_by("-created_at", "-id")
-        )
-        if not tokens:
-            return None
+        return cls.objects.filter(
+            user=user, is_agent=True, revoked_at__isnull=True,
+        ).order_by("-created_at", "-id").first()
 
-        primary = tokens[0]
-        extras = tokens[1:]
-        if extras:
-            cls.objects.filter(id__in=[token.id for token in extras]).update(
-                revoked_at=timezone.now()
-            )
-        return primary
-
-    @classmethod
-    def ensure_agent_token(cls, user):
-        token = cls.resolve_active_agent(user)
-        if token is None:
-            token, raw_token = cls.issue(
-                user=user,
-                name=cls.AGENT_TOKEN_NAME,
-                can_write=True,
-                is_agent=True,
-            )
-            return token, raw_token, True
-
-        updated_fields = []
-        if token.name != cls.AGENT_TOKEN_NAME:
-            token.name = cls.AGENT_TOKEN_NAME
-            updated_fields.append("name")
-        if not token.can_write:
-            token.can_write = True
-            updated_fields.append("can_write")
-        if not token.is_agent:
-            token.is_agent = True
-            updated_fields.append("is_agent")
-        if updated_fields:
-            token.save(update_fields=updated_fields)
-
-        return token, None, False
-
-    def rotate_secret(self):
+    def rotate_secret(self, *, can_write=None):
         raw_token = self._generate_raw_token()
         self.token_prefix = raw_token[:12]
         self.token_hash = self._hash_token(raw_token)
-        self.can_write = True
-        self.save(update_fields=["token_prefix", "token_hash", "can_write"])
+        if can_write is not None:
+            self.can_write = can_write
+        self.last_used_at = None
+        self.save(update_fields=["token_prefix", "token_hash", "can_write", "last_used_at"])
         return raw_token
 
     @classmethod

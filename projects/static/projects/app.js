@@ -159,9 +159,6 @@
     isRouteNotFound: false,
     isBooting: false,
     loadedCommentsIssueId: null,
-    commentDraft: "",
-    commentFeedback: "",
-    isCommentSubmitting: false,
     editingCommentId: null,
     commentEditDraft: "",
     commentEditFeedback: "",
@@ -182,31 +179,21 @@
       owned: !isInitialMobileViewport,
       interacted: false,
     },
-    messageComposerBody: "",
-    messageComposerFeedback: "",
-    messageComposerFeedbackTone: "",
-    isMessageComposerSubmitting: false,
     apiTokens: [],
-    apiTokenSecrets: {},
+    tokenWriteAccess: false,
+    tokenStatusReady: false,
     isApiTokensLoading: false,
     apiTokenFeedback: "",
     apiTokenFeedbackTone: "",
     agentPromptCopyFeedback: "",
     agentPromptCopyFeedbackTone: "",
     latestCreatedTokenValue: "",
-    agentPromptValue: "",
     agentPromptPreset: "portfolio-triage",
     agentPromptProjectSlug: "",
     agentPromptProjects: [],
     isAgentPromptProjectsLoading: false,
     isAgentRefreshSubmitting: false,
     isContactOpen: false,
-    contactSenderName: "",
-    contactSenderEmail: "",
-    contactBody: "",
-    contactFeedback: "",
-    contactFeedbackTone: "",
-    isContactSubmitting: false,
     isNewIssueOpen: false,
     newIssueTitle: "",
     newIssueDescription: "",
@@ -253,6 +240,7 @@
     isUpgradePlanOpen: false,
     isUpgradePlanSubmitting: false,
     upgradePlanFeedback: "",
+    currentUserId: bootstrap.user_id || null,
     isAuthenticated: Boolean(bootstrap.isAuthenticated),
     currentUserHandle: String(bootstrap.currentUserHandle || "").trim(),
     currentUserAvatarUrl: String(bootstrap.currentUserAvatarUrl || "").trim(),
@@ -272,6 +260,34 @@
     isPricingSubmitting: false,
     ownerHandle: "",
   };
+
+  // Private, per-page drafts. A late request keeps its original draft object.
+  const drafts = new Map();
+  let commentsRequest = 0;
+  let assessmentRequest = 0;
+  let messagesRequest = 0;
+  let tokenRequest = 0;
+  let tokenContext = "";
+
+  function draftFor(kind, target) {
+    const key = JSON.stringify([state.currentUserId, kind, target]);
+    if (!drafts.has(key)) {
+      drafts.set(key, { key, body: "", senderName: "", senderEmail: "", feedback: "", tone: "", sending: false });
+    }
+    return drafts.get(key);
+  }
+
+  function contactDraft() {
+    return draftFor("contact", [state.ownerHandle, state.selectedProjectSlug]);
+  }
+
+  function actorHeaders() {
+    return { "X-FeatureRequest-Actor": String(state.currentUserId || "guest") };
+  }
+
+  function privateWriteHeaders() {
+    return { ...actorHeaders(), "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() };
+  }
 
   const ICONS = {
     "alert-triangle": '<path d="m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
@@ -667,28 +683,33 @@
     return projectUrl.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   }
 
-  function agentTokenStorageKey(handle) {
-    return `fr_agent_token_secret:${normalizeHandle(handle || "anonymous")}`;
+  function removeLegacyAgentSecrets() {
+    try {
+      const storage = window.localStorage;
+      for (let i = storage.length - 1; i >= 0; i--) {
+        const key = storage.key(i);
+        if (key?.startsWith("fr_agent_token_secret:")) storage.removeItem(key);
+      }
+    } catch {
+      // Storage may be unavailable in private browsing.
+    }
   }
 
-  function readStoredAgentToken(handle) {
-    try {
-      return String(window.localStorage.getItem(agentTokenStorageKey(handle)) || "");
-    } catch {
-      return "";
-    }
-  }
-
-  function writeStoredAgentToken(handle, tokenValue) {
-    const value = String(tokenValue || "").trim();
-    if (!value) {
-      return;
-    }
-    try {
-      window.localStorage.setItem(agentTokenStorageKey(handle), value);
-    } catch {
-      // Storage can fail in private browsing; the visible token still works.
-    }
+  function syncTokenContext() {
+    const context = state.isAuthenticated && ["settingsConnectAgent", "settingsApi"].includes(state.view)
+      ? `${state.currentUserId}:${state.view}` : "";
+    if (context === tokenContext) return;
+    tokenContext = context;
+    tokenRequest++;
+    state.latestCreatedTokenValue = "";
+    state.apiTokens = [];
+    state.tokenWriteAccess = false;
+    state.tokenStatusReady = false;
+    state.isApiTokensLoading = false;
+    state.isAgentRefreshSubmitting = false;
+    state.apiTokenFeedback = "";
+    state.apiTokenFeedbackTone = "";
+    state.agentPromptCopyFeedback = "";
   }
 
   function agentSkillCatalogUrl(baseUrl) {
@@ -705,9 +726,8 @@
     return PROJECT_AGENT_PROMPT_PRESETS.has(normalizeAgentPromptPreset(value));
   }
 
-  function buildAgentPromptText(baseUrl, tokenValue, options = {}) {
+  function buildAgentPromptText(baseUrl, options = {}) {
     const baseOrigin = String(baseUrl || "").replace(/\/+$/, "");
-    const token = String(tokenValue || "YOUR_AGENT_TOKEN").trim() || "YOUR_AGENT_TOKEN";
     const preset = normalizeAgentPromptPreset(options.preset);
     const project = options.project || null;
     const ownerHandle = normalizeHandle(options.ownerHandle || project?.owner_handle || "");
@@ -716,12 +736,13 @@
     const commonLines = [
       "Use the FeatureRequest skill to manage feature requests via API.",
       "",
-      `API token: ${token}`,
       `Base URL: ${baseOrigin}`,
       `Skill catalog: ${agentSkillCatalogUrl(baseOrigin)}`,
       "",
-      "Authentication: use Authorization: Bearer <API token> for API calls.",
-      "If the token is already provided above, do not call the agent-token connect/refresh endpoints; those endpoints are only for web-session onboarding.",
+      "Use a separately configured API credential only on /api. Never include credentials in prompts or manage tokens.",
+      preset === "project-implementation"
+        ? "Use the permissions already granted to that credential."
+        : "Use a read-only API token for this triage task.",
     ];
 
     if (preset === "project-triage") {
@@ -780,8 +801,8 @@
       .join("\n");
   }
 
-  function buildProjectAgentPromptText(project, tokenValue) {
-    return buildAgentPromptText(window.location.origin, tokenValue, {
+  function buildProjectAgentPromptText(project) {
+    return buildAgentPromptText(window.location.origin, {
       preset: "project-triage",
       ownerHandle: project.owner_handle || state.ownerHandle,
       project,
@@ -981,13 +1002,7 @@
       projectLimitToUse > 1 || (state.subscriptionTier === "pro_30" && !state.subscriptionStatus);
     const isAtProjectLimit = isOwnerViewer && !hasActivePaidPlan && state.projects.length >= projectLimitToUse;
     const apiBaseUrl = window.location.origin.replace(/\/+$/, "");
-    const apiTokens = Array.isArray(state.apiTokens) ? state.apiTokens : [];
-    const activeAgentToken = apiTokens.length ? apiTokens[0] : null;
-    const activeAgentTokenSecret = activeAgentToken ? String(state.apiTokenSecrets[activeAgentToken.id] || "") : "";
-    const visibleAgentTokenValue =
-      activeAgentTokenSecret ||
-      state.latestCreatedTokenValue ||
-      (activeAgentToken ? `${activeAgentToken.token_prefix}••••••••` : "");
+    const activeAgentToken = state.view === "settingsConnectAgent" ? state.apiTokens[0] || null : null;
     const agentPromptProjects = Array.isArray(state.agentPromptProjects) ? state.agentPromptProjects : [];
     const selectedAgentPromptProject =
       agentPromptProjects.find((project) => project.slug === state.agentPromptProjectSlug) ||
@@ -995,7 +1010,7 @@
       null;
     const agentPromptPreset = normalizeAgentPromptPreset(state.agentPromptPreset);
     const agentPromptProject = isProjectAgentPromptPreset(agentPromptPreset) ? selectedAgentPromptProject : null;
-    const promptTextValue = buildAgentPromptText(apiBaseUrl, activeAgentTokenSecret || state.latestCreatedTokenValue, {
+    const promptTextValue = buildAgentPromptText(apiBaseUrl, {
       preset: agentPromptPreset,
       ownerHandle: normalizeHandle(state.currentUserHandle),
       project: agentPromptProject,
@@ -1033,9 +1048,6 @@
       isAtProjectLimit,
       apiBaseUrl,
       activeAgentToken,
-      activeAgentTokenSecret,
-      visibleAgentTokenValue,
-      canCopyActiveAgentToken: Boolean(activeAgentTokenSecret),
       agentPromptProjects,
       selectedAgentPromptProject,
       agentPromptPreset,
@@ -1286,6 +1298,7 @@
   }
 
   function render() {
+    syncTokenContext();
     const activeElement = document.activeElement;
     const focusKey = activeElement?.dataset?.bind || "";
     const focusedSettingsTab = activeElement?.dataset?.action === "select-project-settings-tab"
@@ -1303,6 +1316,10 @@
     const computed = getComputed();
     updateHead(computed);
     syncProjectDrafts(computed.selectedProject);
+    const activeIssue = state.view === "issues" && state.isIssueDetailOpen ? computed.selectedIssue : null;
+    ensureSelectedIssueComments(activeIssue);
+    const feedbackWidget = document.querySelector("[data-feature-request-widget]");
+    if (feedbackWidget) feedbackWidget.hidden = Boolean(activeIssue || state.view === "messages" || state.isContactOpen);
 
     root.innerHTML = isLandingRoute() ? renderLanding() : renderApplication(computed);
     for (const position of preservedScrollPositions) {
@@ -1330,7 +1347,6 @@
     if (focusedSettingsTab) {
       document.getElementById(`project-settings-tab-${focusedSettingsTab}`)?.focus({ preventScroll: true });
     }
-    ensureSelectedIssueComments(state.isIssueDetailOpen ? computed.selectedIssue : null);
   }
 
   function getVisibleBoundElement(focusKey) {
@@ -1379,8 +1395,8 @@
       return;
     }
     state.loadedCommentsIssueId = nextId;
+    commentsRequest++;
     state.comments = [];
-    state.commentFeedback = "";
     state.isIssueEditOpen = false;
     state.issueTitleDraft = selectedIssue?.title || "";
     state.issueDescriptionDraft = selectedIssue?.description || "";
@@ -1393,10 +1409,7 @@
     state.commentEditDraft = "";
     state.commentEditFeedback = "";
     if (nextId) {
-      refreshComments(nextId).catch(() => {
-        state.comments = [];
-        render();
-      });
+      refreshComments(nextId);
       refreshScopeAssessment(nextId);
       if (getComputed().isOwnerViewer) {
         if (!state.projectSpec && getComputed().selectedProject?.has_spec) {
@@ -1974,6 +1987,7 @@
 
   function renderIssueDetail(computed, options = {}) {
     const issue = computed.selectedIssue;
+    const draft = draftFor("comment", issue.id);
     const showBackButton = Boolean(options.showBackButton);
     const canEditSelectedIssue =
       state.isAuthenticated &&
@@ -2006,16 +2020,16 @@
           </div>
         </div>
         <div class="border-t border-[#e5e7eb] bg-[#f9fafb] p-4 space-y-3">
-          <textarea data-bind="commentDraft" rows="3" class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none" placeholder="${state.isAuthenticated ? "Type your comment..." : "Login to post a comment."}"${disabledAttr(!state.isAuthenticated || state.isCommentSubmitting)}>${escapeHtml(state.commentDraft)}</textarea>
+          <textarea data-bind="commentDraft" data-draft="${escapeAttr(draft.key)}" aria-label="Comment on request #${issue.id}" rows="3" class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none" placeholder="${state.isAuthenticated ? "Type your comment..." : "Login to post a comment."}"${disabledAttr(!state.isAuthenticated || draft.sending)}>${escapeHtml(draft.body)}</textarea>
           <div class="flex items-center justify-between">
             ${
-              state.commentFeedback
-                ? `<span class="text-[10px] font-mono ${state.commentFeedback.toLowerCase().includes("rejected by moderation") ? "text-[#b91c1c]" : "text-[#d1d5db]"}">${escapeHtml(state.commentFeedback)}</span>`
+              draft.feedback
+                ? `<span class="text-[10px] font-mono ${draft.tone === "error" ? "text-[#b91c1c]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>`
                 : String(issue.status || "").toLowerCase() === "closed"
                   ? `<span class="text-[10px] font-mono text-[#b45309]">This item is closed. You can still post here but I suggest creating a new request.</span>`
                   : `<span class="text-[10px] font-mono text-[#d1d5db]">Markdown supported</span>`
             }
-            <button type="button" data-action="post-comment" class="px-4 py-1.5 bg-[#111827] text-white text-xs font-bold rounded-sm-ds hover:bg-black transition-colors disabled:opacity-45 disabled:cursor-not-allowed"${disabledAttr(!state.isAuthenticated || state.isCommentSubmitting || !state.commentDraft.trim())}>Post Comment</button>
+            <button type="button" data-action="post-comment" data-draft="${escapeAttr(draft.key)}" class="px-4 py-1.5 bg-[#111827] text-white text-xs font-bold rounded-sm-ds hover:bg-black transition-colors disabled:opacity-45 disabled:cursor-not-allowed"${disabledAttr(!state.isAuthenticated || draft.sending || !draft.body.trim())}>Post Comment</button>
           </div>
         </div>
       </div>`;
@@ -2094,9 +2108,10 @@
   }
 
   function renderMessagesView(computed) {
+    const showConversation = Boolean(state.selectedMessageThreadId);
     return `
       <div class="flex-1 flex overflow-hidden">
-        <section class="w-full md:w-[360px] border-r border-[#e5e7eb] bg-white flex flex-col shrink-0">
+        <section class="${showConversation ? "hidden lg:flex" : "flex"} w-full lg:w-[360px] border-r border-[#e5e7eb] bg-white flex-col shrink-0">
           <div class="p-4 border-b border-[#e5e7eb] space-y-2"><div class="flex items-center justify-between"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">Messages</h2>${state.isAuthenticated ? `<button type="button" data-action="refresh-messages" class="text-[10px] font-mono font-bold text-[#6b7280] hover:text-[#111827] uppercase">Refresh</button>` : ""}</div><p class="text-xs text-[#6b7280]">${state.isMessagesLoading ? "Loading conversations..." : computed.messageThreads.length ? "Select a conversation to view messages." : "No conversations found yet."}</p></div>
           <div class="flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
             ${
@@ -2108,7 +2123,7 @@
             }
           </div>
         </section>
-        <main class="flex-1 bg-white flex flex-col overflow-hidden">${renderMessageThreadDetail(computed)}</main>
+        <main class="${showConversation ? "flex" : "hidden lg:flex"} flex-1 bg-white flex-col overflow-hidden">${renderMessageThreadDetail(computed)}</main>
       </div>`;
   }
 
@@ -2126,6 +2141,7 @@
     const selectedHandle = computed.selectedMessageHandle;
     return `
       <div class="border-b border-[#e5e7eb] px-4 py-3">
+        <button type="button" data-action="back-to-messages" class="lg:hidden flex items-center gap-1 mb-2 text-xs font-bold">${icon("chevron-left", 14)}Messages</button>
         <div class="flex items-center justify-between gap-2"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">${escapeHtml(thread ? getMessageThreadLabel(thread) : getMessageThreadLabelById(state.selectedMessageThreadId))}</h2>${selectedHandle ? `<span class="text-[10px] font-mono text-[#6b7280]">${thread ? thread.messages.length : 0} message${thread?.messages.length === 1 ? "" : "s"}</span>` : `<span class="text-[10px] font-mono text-[#6b7280]">No conversation selected</span>`}</div>
         ${!state.isAuthenticated ? `<p class="mt-2 text-xs text-[#6b7280]">Sign in to open your message inbox.</p>` : ""}
       </div>
@@ -2152,6 +2168,7 @@
   }
 
   function renderMessageComposer(computed) {
+    const draft = draftFor("message", state.selectedMessageThreadId);
     if (!computed.selectedMessageHandle) {
       return `<p class="text-xs text-[#6b7280]">Select a conversation to send a message.</p>`;
     }
@@ -2162,10 +2179,10 @@
       return `<p class="text-xs text-[#6b7280]">Select another user to start a conversation.</p>`;
     }
     return `
-      <textarea data-bind="messageComposerBody" rows="3" placeholder="Message ${escapeAttr(getMessageThreadLabelById(state.selectedMessageThreadId))}..." class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none"${disabledAttr(state.isMessageComposerSubmitting)}>${escapeHtml(state.messageComposerBody)}</textarea>
+      <textarea data-bind="messageComposerBody" data-draft="${escapeAttr(draft.key)}" aria-label="Message @${escapeAttr(computed.selectedMessageHandle)}" rows="3" placeholder="Message ${escapeAttr(getMessageThreadLabelById(state.selectedMessageThreadId))}..." class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none"${disabledAttr(draft.sending)}>${escapeHtml(draft.body)}</textarea>
       <div class="flex items-center justify-between gap-3">
-        ${state.messageComposerFeedback ? `<span class="text-xs ${state.messageComposerFeedbackTone === "error" ? "text-[#dc2626]" : state.messageComposerFeedbackTone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(state.messageComposerFeedback)}</span>` : `<span class="text-xs text-[#6b7280]">Press send to deliver instantly.</span>`}
-        <button type="button" data-action="send-direct-message" class="px-4 py-1.5 bg-[#06B6D4] text-white text-xs font-bold rounded-sm-ds hover:bg-cyan-600 transition-colors disabled:opacity-45"${disabledAttr(state.isMessageComposerSubmitting || !state.messageComposerBody.trim())}>${state.isMessageComposerSubmitting ? "Sending..." : "Send"}</button>
+        ${draft.feedback ? `<span class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>` : `<span class="text-xs text-[#6b7280]">To @${escapeHtml(computed.selectedMessageHandle)}</span>`}
+        <button type="button" data-action="send-direct-message" data-draft="${escapeAttr(draft.key)}" class="px-4 py-1.5 bg-[#06B6D4] text-white text-xs font-bold rounded-sm-ds hover:bg-cyan-600 transition-colors disabled:opacity-45"${disabledAttr(draft.sending || !draft.body.trim())}>${draft.sending ? "Sending..." : "Send"}</button>
       </div>`;
   }
 
@@ -2179,8 +2196,8 @@
               <div><h2 class="text-2xl font-bold text-[#111827] mb-2">General Settings</h2><p class="text-sm text-[#6b7280]">Global workspace settings live here. API access applies to all of your projects.</p></div>
               ${renderArchivedProjects()}
               <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <section class="rounded-md-ds border border-[#e5e7eb] bg-white p-6 space-y-4"><h3 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">API Access</h3>${state.isAuthenticated ? `<div class="space-y-1"><p class="text-sm text-[#111827]">Generate and manage tokens for programmatic access.</p><p class="text-xs text-[#6b7280]">Your API tokens inherit your account permissions and can access all of your projects.</p><a href="${settingsUrl("api")}" data-action="settings-nav" data-section="api" class="inline-flex items-center gap-2 rounded-sm-ds bg-[#111827] px-4 py-2 text-xs font-bold uppercase tracking-wide text-white hover:bg-black transition-colors">${icon("key", 14)}Open API Access</a></div>` : `<div class="space-y-3"><p class="text-sm text-[#6b7280]">Sign in to manage settings and API tokens.</p><button type="button" data-action="open-auth" data-mode="signIn" class="px-4 py-2 bg-[#111827] text-white text-xs font-bold rounded-sm-ds hover:bg-black transition-colors">Sign In</button></div>`}</section>
-                <section class="rounded-md-ds border border-[#e5e7eb] bg-white p-6 space-y-4"><h3 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">Agent Integration</h3><div class="space-y-2 text-sm text-[#6b7280]"><p>One agent token is maintained per user.</p><p>It is write-enabled and only rotates when you refresh it.</p></div><a href="${settingsUrl("connect-agent")}" data-action="settings-nav" data-section="connect-agent" class="inline-flex items-center gap-2 rounded-sm-ds bg-[#06B6D4] px-4 py-2 text-xs font-bold uppercase tracking-wide text-white hover:bg-cyan-600 transition-colors">${icon("bot", 14)}Open Agent Integration</a></section>
+                <section class="rounded-md-ds border border-[#e5e7eb] bg-white p-6 space-y-4"><h3 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">API Access</h3>${state.isAuthenticated ? `<div class="space-y-1"><p class="text-sm text-[#111827]">Generate and manage tokens for programmatic access.</p><p class="text-xs text-[#6b7280]">Check each token’s access before sharing it with an integration.</p><a href="${settingsUrl("api")}" data-action="settings-nav" data-section="api" class="inline-flex items-center gap-2 rounded-sm-ds bg-[#111827] px-4 py-2 text-xs font-bold uppercase tracking-wide text-white hover:bg-black transition-colors">${icon("key", 14)}Open API Access</a></div>` : `<div class="space-y-3"><p class="text-sm text-[#6b7280]">Sign in to manage settings and API tokens.</p><button type="button" data-action="open-auth" data-mode="signIn" class="px-4 py-2 bg-[#111827] text-white text-xs font-bold rounded-sm-ds hover:bg-black transition-colors">Sign In</button></div>`}</section>
+                <section class="rounded-md-ds border border-[#e5e7eb] bg-white p-6 space-y-4"><h3 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">Agent Integration</h3><div class="space-y-2 text-sm text-[#6b7280]"><p>Create a read-only token or explicitly allow writes. Prompts never include your token.</p></div><a href="${settingsUrl("connect-agent")}" data-action="settings-nav" data-section="connect-agent" class="inline-flex items-center gap-2 rounded-sm-ds bg-[#06B6D4] px-4 py-2 text-xs font-bold uppercase tracking-wide text-white hover:bg-cyan-600 transition-colors">${icon("bot", 14)}Open Agent Integration</a></section>
               </div>
             </div>
           </div>
@@ -2209,36 +2226,73 @@
       { method: "GET", path: "/api/projects", description: "List current user's projects" },
       { method: "POST", path: "/api/projects/<owner_handle>/<project_slug>/issues", description: "Create an issue in a project" },
       { method: "GET", path: "/api/issues/<issue_id>", description: "Get issue details" },
-      { method: "GET", path: "/api/auth/agent-token", description: "Get single agent-token status" },
-      { method: "POST", path: "/api/auth/agent-token/connect", description: "Create single token if missing (or rotate existing)" },
-      { method: "POST", path: "/api/auth/agent-token/refresh", description: "Rotate existing agent token" },
     ];
     return `
       <div class="flex-1 bg-white flex flex-col overflow-hidden">
         <div class="p-4 border-b border-[#e5e7eb] bg-white md:hidden">${renderSettingsMobileNav(computed)}</div>
-        <div class="flex-1 flex flex-col md:flex-row overflow-hidden">
-          <section class="flex-1 flex flex-col min-w-0 bg-white md:border-r border-[#e5e7eb]">
+        <div class="flex-1 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
+          <section class="shrink-0 lg:flex-1 flex flex-col min-w-0 bg-white lg:overflow-y-auto lg:border-r border-[#e5e7eb]">
             <div class="p-6 space-y-4 ${computed.isConnectAgentView ? "" : "border-b border-[#e5e7eb]"}">
               <div class="flex items-start justify-between gap-4"><h1 class="text-xl font-bold tracking-tight text-[#111827]">${computed.isConnectAgentView ? "Connect Agent" : "API Access"}</h1></div>
               ${
                 computed.isConnectAgentView
-                  ? `<p class="text-sm text-[#6b7280]">Connect your agent once so it can work with your feature requests automatically.</p><div class="rounded-sm-ds border border-[#fde68a] bg-[#fffbeb] p-3 text-sm text-[#92400e] flex items-start gap-2">${icon("alert-triangle", 16, "mt-0.5 shrink-0")}<span>The agents can act on your behalf without any permission restriction. In other words, they can do whatever you can do on this platform. Only use agents you trust.</span></div><div class="rounded-sm-ds border border-[#e5e7eb] bg-[#f9fafb] p-3 space-y-2"><p class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]">Agent Token</p><div class="flex flex-col md:flex-row md:items-center gap-2"><code class="flex-1 block w-full overflow-x-auto rounded-sm-ds bg-white border border-[#e5e7eb] px-2 py-1 text-[11px] text-[#111827]">${escapeHtml(computed.visibleAgentTokenValue || "Preparing token...")}</code><div class="flex items-center gap-2"><button type="button" data-action="copy-agent-token" class="inline-flex items-center gap-1 rounded-sm-ds border border-[#e5e7eb] bg-white px-2 py-1 text-[10px] font-bold text-[#111827] hover:bg-[#f3f4f6] disabled:opacity-45" title="${computed.canCopyActiveAgentToken ? "Copy token" : "Refresh token to copy"}"${disabledAttr(!computed.canCopyActiveAgentToken)}>${icon("copy", 12)}Copy</button><button type="button" data-action="refresh-agent-token" class="inline-flex items-center gap-1 rounded-sm-ds border border-[#e5e7eb] bg-white px-2 py-1 text-[10px] font-bold text-[#111827] hover:bg-[#f3f4f6] disabled:opacity-45"${disabledAttr(!state.isAuthenticated || state.isApiTokensLoading || state.isAgentRefreshSubmitting)}>${state.isAgentRefreshSubmitting ? "Refreshing..." : "Refresh"}</button></div></div><p class="text-[11px] text-[#6b7280]">The token does not expire. Refresh if you want to revoke the current token and issue a new one.</p></div>${renderAgentPromptPresetPicker(computed)}`
-                  : `<p class="text-sm text-[#6b7280]">Manage API endpoints and authentication details for integrations.</p>`
+                  ? `${renderAgentToken(computed)}${renderAgentPromptPresetPicker(computed)}`
+                  : `<p class="text-sm text-[#6b7280]">Active API tokens for this account. <a class="underline" href="${settingsUrl("connect-agent")}" data-action="settings-nav" data-section="connect-agent">Manage agent token</a></p>`
               }
-              ${state.apiTokenFeedback ? `<p class="text-xs ${state.apiTokenFeedbackTone === "error" ? "text-[#dc2626]" : state.apiTokenFeedbackTone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(state.apiTokenFeedback)}</p>` : ""}
+              ${state.apiTokenFeedback ? `<p role="status" class="text-xs ${state.apiTokenFeedbackTone === "error" ? "text-[#dc2626]" : state.apiTokenFeedbackTone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(state.apiTokenFeedback)}</p>` : ""}
             </div>
             <div class="flex-1 overflow-y-auto">${computed.isConnectAgentView ? "" : renderApiTokensTable()}</div>
           </section>
-          <aside class="w-full md:w-[460px] flex flex-col bg-[#f9fafb] border-t border-[#e5e7eb] md:border-t-0">
+          <aside class="w-full shrink-0 lg:w-[420px] flex flex-col bg-[#f9fafb] border-t border-[#e5e7eb] lg:border-t-0">
             <div class="p-6 border-b border-[#e5e7eb] bg-white"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280] flex items-center gap-2">${icon("key", 14)}${computed.isConnectAgentView ? "Agent Prompt" : "API Quickstart"}</h2></div>
             ${
               computed.isConnectAgentView
-                ? `<div class="flex-1 overflow-y-auto p-6 space-y-4"><p class="text-sm text-[#6b7280]">Give this prompt to your agent to manage your feature requests.</p><div class="rounded-sm-ds border border-[#e5e7eb] bg-white p-3 space-y-3"><pre class="block w-full overflow-x-auto whitespace-pre-wrap rounded-sm-ds bg-[#f9fafb] border border-[#e5e7eb] px-2 py-2 text-[11px] text-[#111827]">${escapeHtml(computed.promptTextValue)}</pre><div class="flex items-center border-t border-[#e5e7eb] pt-2 ${state.agentPromptCopyFeedback ? "justify-between" : "justify-end"}">${state.agentPromptCopyFeedback ? `<p class="text-[11px] ${state.agentPromptCopyFeedbackTone === "error" ? "text-[#dc2626]" : "text-[#16a34a]"}">${escapeHtml(state.agentPromptCopyFeedback)}</p>` : ""}<button type="button" data-action="copy-agent-prompt" class="inline-flex items-center gap-1 rounded-sm-ds border border-[#e5e7eb] bg-white px-2 py-1 text-[10px] font-bold text-[#111827] hover:bg-[#f3f4f6]">${icon("copy", 12)}Copy Prompt</button></div></div></div>`
-                : `<div class="flex-1 overflow-y-auto p-6 space-y-6"><div class="space-y-3"><h3 class="text-xs font-bold uppercase font-mono text-[#6b7280] tracking-wider">Endpoint URL</h3><div class="bg-[#111827] text-white p-3 rounded-sm-ds font-mono text-xs break-all">${escapeHtml(computed.apiBaseUrl)}</div><button type="button" data-action="copy-base-url" class="text-[10px] font-mono font-bold uppercase text-[#6b7280] hover:text-[#111827]">Copy base URL</button></div><div class="space-y-4"><h3 class="text-xs font-bold uppercase font-mono text-[#6b7280] tracking-wider">Authentication</h3><p class="text-xs text-[#6b7280] leading-relaxed">Include your API token in the <code class="bg-[#e5e7eb] px-1 rounded text-[#111827]">Authorization</code> header as a Bearer token.</p><div class="bg-[#111827] text-gray-300 p-3 rounded-sm-ds font-mono text-[11px] overflow-x-auto">curl -H "Authorization: Bearer YOUR_TOKEN" \\<br>${escapeHtml(computed.apiBaseUrl)}/api/projects</div></div><div class="space-y-4"><h3 class="text-xs font-bold uppercase font-mono text-[#6b7280] tracking-wider">Common Endpoints</h3><div class="space-y-2">${apiQuickstartEndpoints.slice(0, 3).map((item) => `<div class="flex items-center justify-between text-[11px] font-mono border-b border-[#e5e7eb] pb-2"><span class="font-bold ${methodTone(item.method)}">${item.method}</span><span class="text-[#111827]">${escapeHtml(item.path.replace("<token_id>", ":token_id"))}</span></div>`).join("")}</div></div><div class="bg-white border border-[#e5e7eb] p-4 rounded-md-ds space-y-2"><p class="text-[11px] text-[#6b7280]">Need the full API spec?</p><a href="/api/docs" target="_blank" rel="noreferrer" class="text-xs font-bold text-[#06B6D4] hover:underline flex items-center gap-1">View Full Docs${icon("external-link", 12)}</a></div></div>`
+                ? `<div class="flex-1 overflow-y-auto p-6 space-y-4"><p class="text-sm text-[#6b7280]">Configure credentials separately. A prompt preset does not change token access.</p><div class="rounded-sm-ds border border-[#e5e7eb] bg-white p-3 space-y-3"><pre class="block w-full overflow-x-auto whitespace-pre-wrap rounded-sm-ds bg-[#f9fafb] border border-[#e5e7eb] px-2 py-2 text-[11px] text-[#111827]">${escapeHtml(computed.promptTextValue)}</pre><div class="flex items-center border-t border-[#e5e7eb] pt-2 ${state.agentPromptCopyFeedback ? "justify-between" : "justify-end"}">${state.agentPromptCopyFeedback ? `<p class="text-[11px] ${state.agentPromptCopyFeedbackTone === "error" ? "text-[#dc2626]" : "text-[#16a34a]"}">${escapeHtml(state.agentPromptCopyFeedback)}</p>` : ""}<button type="button" data-action="copy-agent-prompt" class="inline-flex items-center gap-1 rounded-sm-ds border border-[#e5e7eb] bg-white px-2 py-1 text-[10px] font-bold text-[#111827] hover:bg-[#f3f4f6]">${icon("copy", 12)}Copy Prompt</button></div></div></div>`
+                : `<div class="flex-1 overflow-y-auto p-6 space-y-6"><div class="space-y-3"><h3 class="text-xs font-bold uppercase font-mono text-[#6b7280] tracking-wider">Endpoint URL</h3><div class="bg-[#111827] text-white p-3 rounded-sm-ds font-mono text-xs break-all">${escapeHtml(computed.apiBaseUrl)}</div><button type="button" data-action="copy-base-url" class="text-[10px] font-mono font-bold uppercase text-[#6b7280] hover:text-[#111827]">Copy base URL</button></div><div class="space-y-4"><h3 class="text-xs font-bold uppercase font-mono text-[#6b7280] tracking-wider">Authentication</h3><p class="text-xs text-[#6b7280] leading-relaxed">Include your API token in the <code class="bg-[#e5e7eb] px-1 rounded text-[#111827]">Authorization</code> header as a Bearer token.</p><div class="bg-[#111827] text-gray-300 p-3 rounded-sm-ds font-mono text-[11px] overflow-x-auto">curl -H "Authorization: Bearer YOUR_TOKEN" \\<br>${escapeHtml(computed.apiBaseUrl)}/api/projects</div></div><div class="space-y-4"><h3 class="text-xs font-bold uppercase font-mono text-[#6b7280] tracking-wider">Common Endpoints</h3><div class="space-y-2">${apiQuickstartEndpoints.map((item) => `<div class="flex items-center justify-between text-[11px] font-mono border-b border-[#e5e7eb] pb-2"><span class="font-bold ${methodTone(item.method)}">${item.method}</span><span class="text-[#111827]">${escapeHtml(item.path.replace("<token_id>", ":token_id"))}</span></div>`).join("")}</div></div><div class="bg-white border border-[#e5e7eb] p-4 rounded-md-ds space-y-2"><p class="text-[11px] text-[#6b7280]">Need the full API spec?</p><a href="/api/docs" target="_blank" rel="noreferrer" class="text-xs font-bold text-[#06B6D4] hover:underline flex items-center gap-1">View Full Docs${icon("external-link", 12)}</a></div></div>`
             }
           </aside>
         </div>
       </div>`;
+  }
+
+  function renderAgentToken(computed) {
+    if (!state.isAuthenticated) {
+      return `<button type="button" data-action="open-auth" data-mode="signIn" class="text-sm font-bold underline">Sign in to manage tokens</button>`;
+    }
+    if (state.isApiTokensLoading) return `<p role="status" class="text-sm">Checking token status…</p>`;
+    if (!state.tokenStatusReady) {
+      return `<button type="button" data-action="reload-tokens" class="text-sm font-bold underline">Reload token status</button>`;
+    }
+    const token = computed.activeAgentToken;
+    const busy = state.isAgentRefreshSubmitting;
+    const button = "rounded-sm-ds bg-[#111827] px-3 py-2 text-xs font-bold text-white disabled:opacity-45";
+    const label = token ? (token.can_write ? "Read and write" : "Read only") : "No token";
+    return `<section class="space-y-3 rounded-sm-ds border border-[#e5e7eb] p-4">
+      <div class="flex items-center justify-between gap-2 text-sm">
+        <h2 class="font-bold">Agent token</h2><span>${label}</span>
+      </div>
+      ${state.latestCreatedTokenValue ? `
+        <p role="status" class="text-xs text-[#6b7280]">Save this token now. It is shown only once.</p>
+        <code class="block break-all rounded-sm-ds bg-[#f9fafb] p-3 text-xs">${escapeHtml(state.latestCreatedTokenValue)}</code>
+        <div class="flex gap-3"><button type="button" data-action="copy-agent-token" class="${button}">Copy token</button>
+        <button type="button" data-action="dismiss-agent-token" class="px-3 py-2 text-xs font-bold">Done</button></div>
+      ` : `
+        ${token ? `<code class="block text-xs">${escapeHtml(token.token_prefix)}••••••••</code>` : ""}
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" data-bind="tokenWriteAccess"${state.tokenWriteAccess ? " checked" : ""}${disabledAttr(busy)}>
+          Allow writes${token ? " on replacement" : ""}
+        </label>
+        <p class="text-xs text-[#6b7280]">Access covers all your projects.${token ? " Rotating disconnects the old token." : ""}</p>
+        <div class="flex flex-wrap gap-3">
+          <button type="button" data-action="${token ? "refresh-agent-token" : "create-agent-token"}" data-id="${token?.id || ""}" class="${button}"${disabledAttr(busy)}>${busy ? "Updating…" : token ? "Rotate token" : "Create token"}</button>
+          ${token ? renderRevokeButton(token) : ""}
+        </div>
+      `}
+    </section>`;
+  }
+
+  function renderRevokeButton(token) {
+    return `<button type="button" data-action="revoke-token" data-id="${token.id}" aria-label="Revoke ${escapeAttr(token.name)} ${escapeAttr(token.token_prefix)}" class="px-3 py-2 text-xs font-bold text-[#b91c1c] disabled:opacity-45"${disabledAttr(state.isAgentRefreshSubmitting)}>Revoke</button>`;
   }
 
   function renderAgentPromptPresetPicker(computed) {
@@ -2279,17 +2333,19 @@
     if (state.isApiTokensLoading) {
       return `<p class="p-6 text-sm text-[#6b7280]">Loading tokens...</p>`;
     }
-    return `
-      <div class="overflow-x-auto">
-        <table class="min-w-full divide-y divide-[#e5e7eb]">
-          <thead class="bg-[#f9fafb] border-b border-[#e5e7eb]"><tr><th class="px-6 py-3 text-left text-[10px] font-mono font-bold text-[#6b7280] uppercase tracking-wider">Name</th><th class="px-6 py-3 text-left text-[10px] font-mono font-bold text-[#6b7280] uppercase tracking-wider">Key</th><th class="px-6 py-3 text-center text-[10px] font-mono font-bold text-[#6b7280] uppercase tracking-wider">Write</th><th class="px-6 py-3 text-left text-[10px] font-mono font-bold text-[#6b7280] uppercase tracking-wider">Created</th></tr></thead>
-          <tbody class="bg-white divide-y divide-[#e5e7eb]">${
-            !state.apiTokens.length
-              ? `<tr><td colspan="4" class="px-6 py-6 text-sm text-[#6b7280]">No API tokens yet.</td></tr>`
-              : state.apiTokens.map((token) => `<tr class="group hover:bg-[#f9fafb] transition-colors"><td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-[#111827]"><div><p>${escapeHtml(token.name)}</p></div></td><td class="px-6 py-4 whitespace-nowrap text-sm"><div class="flex items-center gap-2"><code class="bg-[#f3f4f6] px-2 py-0.5 rounded-sm-ds font-mono text-xs text-[#6b7280]">${escapeHtml(token.token_prefix)}••••••••</code><button type="button" data-action="copy-api-token" data-id="${token.id}" title="${state.apiTokenSecrets[token.id] ? "Copy Token" : "Token value unavailable"}" class="text-[#9ca3af] hover:text-[#06B6D4] transition-all ${state.apiTokenSecrets[token.id] ? "opacity-0 group-hover:opacity-100" : "opacity-35 cursor-not-allowed"}"${disabledAttr(!state.apiTokenSecrets[token.id])}>${icon("copy", 14)}</button></div></td><td class="px-6 py-4 whitespace-nowrap text-center text-sm"><span class="inline-flex items-center justify-center text-xs font-mono font-bold rounded-sm-ds w-6 h-6 ${token.can_write ? "text-[#16a34a] bg-[#f0fdf4]" : "text-[#dc2626] bg-[#fef2f2]"}" aria-label="${token.can_write ? "Writable token" : "Read-only token"}">${token.can_write ? "✓" : "✕"}</span></td><td class="px-6 py-4 whitespace-nowrap text-xs text-[#6b7280] font-mono">${formatLongDate(token.created_at)}</td></tr>`).join("")
-          }</tbody>
-        </table>
-      </div>`;
+    if (!state.tokenStatusReady) {
+      return `<button type="button" data-action="reload-tokens" class="p-6 text-sm font-bold underline">Reload token status</button>`;
+    }
+    if (!state.apiTokens.length) return `<p class="p-6 text-sm text-[#6b7280]">No active tokens.</p>`;
+    return `<ul class="divide-y divide-[#e5e7eb]">${state.apiTokens.map((token) => `
+      <li class="flex items-center justify-between gap-2 px-6 py-4">
+        <div class="min-w-0 space-y-1">
+          <p class="break-words text-sm font-bold">${escapeHtml(token.name)}</p>
+          <p class="text-xs"><code>${escapeHtml(token.token_prefix)}••••</code> · ${token.can_write ? "Read and write" : "Read only"}</p>
+          <p class="text-xs text-[#6b7280]">Created ${formatLongDate(token.created_at)} · ${token.last_used_at ? `Last used ${formatRelativeDate(token.last_used_at)}` : "Never used"}</p>
+        </div>
+        ${renderRevokeButton(token)}
+      </li>`).join("")}</ul>`;
   }
 
   function renderProductSpecView(computed) {
@@ -2353,16 +2409,15 @@
   }
 
   function renderProjectAgentPromptSettings(project, computed) {
-    const tokenValue = computed.isOwnerViewer ? computed.activeAgentTokenSecret || state.latestCreatedTokenValue : "";
-    const feedback = state.projectAgentPromptCopyFeedback || (state.apiTokenFeedbackTone === "error" ? state.apiTokenFeedback : "");
-    const feedbackTone = state.projectAgentPromptCopyFeedback ? state.projectAgentPromptCopyFeedbackTone : state.apiTokenFeedbackTone;
+    const feedback = state.projectAgentPromptCopyFeedback;
+    const feedbackTone = state.projectAgentPromptCopyFeedbackTone;
     return `
       <section class="space-y-4">
         <div class="flex items-center justify-end gap-3">
           ${feedback ? `<p role="status" class="mr-auto text-xs ${feedbackTone === "error" ? "text-[#dc2626]" : "text-[#16a34a]"}">${escapeHtml(feedback)}</p>` : ""}
-          <button type="button" data-action="copy-project-agent-prompt" class="inline-flex items-center gap-1.5 shrink-0 rounded-sm-ds border border-[#e5e7eb] bg-white px-3 py-2 text-xs font-bold text-[#111827] hover:bg-[#f3f4f6] disabled:opacity-45"${disabledAttr(!computed.isOwnerViewer || state.isApiTokensLoading || state.isProjectAgentPromptCopying)}>${icon("copy", 14)}${state.isProjectAgentPromptCopying ? "Copying…" : "Copy prompt"}</button>
+          <button type="button" data-action="copy-project-agent-prompt" class="inline-flex items-center gap-1.5 shrink-0 rounded-sm-ds border border-[#e5e7eb] bg-white px-3 py-2 text-xs font-bold text-[#111827] hover:bg-[#f3f4f6] disabled:opacity-45"${disabledAttr(!computed.isOwnerViewer || state.isProjectAgentPromptCopying)}>${icon("copy", 14)}${state.isProjectAgentPromptCopying ? "Copying…" : "Copy prompt"}</button>
         </div>
-        <pre class="whitespace-pre-wrap break-words rounded-sm-ds border border-[#e5e7eb] bg-[#f9fafb] p-4 font-mono text-xs leading-relaxed text-[#111827]">${escapeHtml(buildProjectAgentPromptText(project, tokenValue))}</pre>
+        <pre class="whitespace-pre-wrap break-words rounded-sm-ds border border-[#e5e7eb] bg-[#f9fafb] p-4 font-mono text-xs leading-relaxed text-[#111827]">${escapeHtml(buildProjectAgentPromptText(project))}</pre>
       </section>`;
   }
 
@@ -2395,19 +2450,6 @@
     render();
     if (focus) {
       document.getElementById(`project-settings-tab-${value}`)?.focus({ preventScroll: true });
-    }
-    refreshProjectSettingsTab();
-  }
-
-  async function refreshProjectSettingsTab() {
-    if (state.projectSettingsTab === "agent-prompt" && getComputed().isOwnerViewer && !state.isApiTokensLoading) {
-      try {
-        await refreshApiTokens();
-      } catch {
-        state.apiTokenFeedback = "Agent token could not be loaded.";
-        state.apiTokenFeedbackTone = "error";
-        render();
-      }
     }
   }
 
@@ -2533,6 +2575,7 @@
     if (!state.isContactOpen) {
       return "";
     }
+    const draft = contactDraft();
     return `
       <div class="fixed inset-0 bg-[#111827]/60 backdrop-blur-[2px] z-[100] flex items-center justify-center p-4" data-action="modal-backdrop" data-modal="contact">
         <div class="bg-white rounded-md-ds shadow-2xl max-w-md w-full overflow-hidden">
@@ -2541,12 +2584,12 @@
             <p class="text-sm text-[#6b7280] mb-6">Have a question or feedback? Send a direct message to the project maintainer.</p>
             ${
               !state.isAuthenticated
-                ? `<div class="space-y-3 mb-4"><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Name</label><input data-bind="contactSenderName" value="${escapeAttr(state.contactSenderName)}" type="text" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Email</label><input data-bind="contactSenderEmail" value="${escapeAttr(state.contactSenderEmail)}" type="email" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div></div>`
+                ? `<div class="space-y-3 mb-4"><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Name</label><input data-bind="contactSenderName" data-field="senderName" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderName)}" type="text" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Email</label><input data-bind="contactSenderEmail" data-field="senderEmail" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderEmail)}" type="email" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div></div>`
                 : ""
             }
-            <div class="space-y-3"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Your Message</label><textarea data-bind="contactBody" rows="4" placeholder="How can we help?" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none">${escapeHtml(state.contactBody)}</textarea>${state.contactFeedback ? `<p class="text-xs ${state.contactFeedbackTone === "error" ? "text-[#dc2626]" : state.contactFeedbackTone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(state.contactFeedback)}</p>` : ""}</div>
+            <div class="space-y-3"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Your Message</label><textarea data-bind="contactBody" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} rows="4" placeholder="How can we help?" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none">${escapeHtml(draft.body)}</textarea>${draft.feedback ? `<p class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</p>` : ""}</div>
           </div>
-          <div class="bg-[#f9fafb] px-6 py-4 flex justify-end gap-3"><button type="button" data-action="close-contact" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="submit-contact" class="px-4 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all shadow-sm disabled:opacity-45"${disabledAttr(state.isContactSubmitting)}>Send Message</button></div>
+          <div class="bg-[#f9fafb] px-6 py-4 flex justify-end gap-3"><button type="button" data-action="close-contact" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="submit-contact" data-draft="${escapeAttr(draft.key)}" class="px-4 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all shadow-sm disabled:opacity-45"${disabledAttr(draft.sending)}>Send Message</button></div>
         </div>
       </div>`;
   }
@@ -2583,6 +2626,7 @@
     const response = await fetch("/auth/me");
     if (!response.ok) {
       state.isAuthenticated = false;
+      state.currentUserId = null;
       state.currentUserHandle = "";
       state.currentUserAvatarUrl = "";
       state.subscriptionTier = "free";
@@ -2591,6 +2635,7 @@
       return;
     }
     const data = await response.json();
+    state.currentUserId = data.user_id || null;
     state.isAuthenticated = Boolean(data.is_authenticated);
     state.currentUserHandle = String(data.current_user_handle || "");
     state.currentUserAvatarUrl = String(data.current_user_avatar_url || "");
@@ -2715,28 +2760,18 @@
   }
 
   async function refreshScopeAssessment(issueId) {
-    if (!issueId) {
-      state.scopeAssessment = null;
-      state.isScopeAssessmentLoading = false;
-      render();
-      return;
-    }
-    state.isScopeAssessmentLoading = true;
-    render();
+    const request = ++assessmentRequest;
+    let assessment;
     try {
       const response = await fetch(`/api/issues/${Number(issueId)}/scope-assessment`);
-      if (response.status === 404) {
-        state.scopeAssessment = null;
-        return;
-      }
-      const payload = await jsonOrEmpty(response);
-      state.scopeAssessment = response.ok ? payload : null;
+      assessment = response.ok ? await jsonOrEmpty(response) : null;
     } catch {
-      state.scopeAssessment = null;
-    } finally {
-      state.isScopeAssessmentLoading = false;
-      render();
+      assessment = null;
     }
+    if (request !== assessmentRequest || state.loadedScopeAssessmentIssueId !== issueId) return;
+    state.scopeAssessment = assessment;
+    state.isScopeAssessmentLoading = false;
+    render();
   }
 
   async function refreshSpecProposals() {
@@ -2847,44 +2882,49 @@
   }
 
   async function refreshComments(issueId) {
-    if (!issueId) {
-      state.comments = [];
-      render();
-      return;
+    const request = ++commentsRequest;
+    try {
+      const response = await fetch(`/api/issues/${issueId}/comments`);
+      if (!response.ok) throw new Error();
+      const comments = await response.json();
+      if (request !== commentsRequest || state.loadedCommentsIssueId !== issueId) return;
+      state.comments = comments;
+    } catch {
+      if (request !== commentsRequest || state.loadedCommentsIssueId !== issueId) return;
+      setStatus("Comments could not be loaded.", true);
     }
-    const response = await fetch(`/api/issues/${issueId}/comments`);
-    if (!response.ok) {
-      state.comments = [];
-      render();
-      return;
-    }
-    state.comments = await response.json();
     render();
   }
 
   async function refreshMessages() {
+    const request = ++messagesRequest;
+    const actor = state.currentUserId;
     if (!state.isAuthenticated) {
       state.messages = [];
+      state.isMessagesLoading = false;
       render();
       return;
     }
     state.isMessagesLoading = true;
     render();
     try {
-      const response = await fetch("/api/me/messages");
-      if (!response.ok) {
-        state.messages = [];
-        setStatus("Messages could not be loaded.", true);
-        return;
+      const response = await fetch("/api/me/messages", { headers: actorHeaders() });
+      if (!response.ok) throw new Error();
+      const messages = await response.json();
+      if (request !== messagesRequest || actor !== state.currentUserId) return;
+      state.messages = messages;
+      if (!state.selectedMessageThreadId && !window.matchMedia("(max-width: 1023px)").matches) {
+        state.selectedMessageThreadId = buildMessageThreads()[0]?.threadId || "";
       }
-      state.messages = await response.json();
-      const computed = getComputed();
-      if (!state.selectedMessageThreadId && computed.messageThreads.length) {
-        state.selectedMessageThreadId = computed.messageThreads[0].threadId;
+    } catch {
+      if (request === messagesRequest && actor === state.currentUserId) {
+        setStatus("Messages could not be loaded.", true);
       }
     } finally {
-      state.isMessagesLoading = false;
-      render();
+      if (request === messagesRequest) {
+        state.isMessagesLoading = false;
+        render();
+      }
     }
   }
 
@@ -2941,123 +2981,53 @@
     }
   }
 
+  function tokenMetadata({ id, name, token_prefix, can_write, created_at, last_used_at }) {
+    return { id, name, token_prefix, can_write, created_at, last_used_at };
+  }
+
   async function refreshApiTokens() {
-    if (!state.isAuthenticated) {
-      state.apiTokens = [];
-      state.latestCreatedTokenValue = "";
-      state.agentPromptValue = "";
-      render();
-      return;
-    }
-    const computed = getComputed();
+    syncTokenContext();
+    if (!tokenContext || state.isAgentRefreshSubmitting) return;
+    const request = ++tokenRequest;
+    const agent = state.view === "settingsConnectAgent";
+    state.latestCreatedTokenValue = "";
+    state.tokenStatusReady = false;
     state.isApiTokensLoading = true;
+    state.apiTokenFeedback = "";
     render();
     try {
-      const response = await fetch("/api/auth/agent-token");
-      if (!response.ok) {
-        state.apiTokens = [];
-        state.apiTokenFeedback = "API tokens could not be loaded.";
-        state.apiTokenFeedbackTone = "error";
-        return;
-      }
+      const response = await fetch(agent ? "/api/auth/agent-token" : "/api/auth/tokens", {
+        cache: "no-store", headers: actorHeaders(),
+      });
+      if (!response.ok) throw new Error();
       const data = await response.json();
-      if (data && data.exists) {
-        const tokenRow = {
-          id: data.id,
-          name: data.name,
-          can_write: Boolean(data.can_write),
-          token_prefix: data.token_prefix,
-          created_at: data.created_at,
-          last_used_at: data.last_used_at,
-        };
-        state.apiTokens = [tokenRow];
-        const storedTokenValue = readStoredAgentToken(state.currentUserHandle);
-        if (storedTokenValue && storedTokenValue.slice(0, 12) === String(data.token_prefix || "")) {
-          state.apiTokenSecrets = { ...state.apiTokenSecrets, [data.id]: storedTokenValue };
-          state.latestCreatedTokenValue = storedTokenValue;
-          state.agentPromptValue = buildAgentPromptText(computed.apiBaseUrl, storedTokenValue);
-        } else {
-          await connectAgentToken();
-        }
-      } else {
-        await connectAgentToken();
-      }
-      state.apiTokenFeedback = "";
-      state.apiTokenFeedbackTone = "";
-    } finally {
-      state.isApiTokensLoading = false;
-      render();
-    }
-  }
-
-  async function connectAgentToken() {
-    const computed = getComputed();
-    await ensureCsrfCookie();
-    const response = await fetch("/api/auth/agent-token/connect", {
-      method: "POST",
-      headers: { "X-CSRFToken": csrfTokenFromCookie() },
-    });
-    const payload = await jsonOrEmpty(response);
-    if (!response.ok) {
-      state.apiTokenFeedback = detailFromPayload(payload, "Agent token could not be loaded.");
+      if (request !== tokenRequest) return;
+      const tokens = agent ? (data.exists ? [data] : []) : data;
+      state.apiTokens = tokens.map(tokenMetadata);
+      state.tokenWriteAccess = agent && Boolean(data.can_write);
+      state.tokenStatusReady = true;
+    } catch {
+      if (request !== tokenRequest) return;
+      state.apiTokens = [];
+      state.apiTokenFeedback = "Token status unavailable. Reload before making changes.";
       state.apiTokenFeedbackTone = "error";
-      state.latestCreatedTokenValue = "";
-      state.agentPromptValue = "";
-      return "";
+    } finally {
+      if (request === tokenRequest) {
+        state.isApiTokensLoading = false;
+        render();
+      }
     }
-    const tokenRow = {
-      id: payload.id,
-      name: payload.name,
-      can_write: Boolean(payload.can_write),
-      token_prefix: payload.token_prefix,
-      created_at: payload.created_at,
-      last_used_at: payload.last_used_at,
-    };
-    const tokenValue = String(payload.token || "");
-    state.apiTokens = [tokenRow];
-    state.latestCreatedTokenValue = tokenValue;
-    if (tokenValue) {
-      writeStoredAgentToken(state.currentUserHandle, tokenValue);
-      state.apiTokenSecrets = { ...state.apiTokenSecrets, [tokenRow.id]: tokenValue };
-      state.agentPromptValue = buildAgentPromptText(computed.apiBaseUrl, tokenValue);
-    }
-    return tokenValue;
-  }
-
-  async function ensureAgentPromptToken() {
-    const computed = getComputed();
-    const existingToken = computed.activeAgentTokenSecret || state.latestCreatedTokenValue;
-    if (existingToken) {
-      return existingToken;
-    }
-    if (!state.isAuthenticated) {
-      return "";
-    }
-    const tokenValue = await connectAgentToken();
-    return tokenValue || getComputed().activeAgentTokenSecret || state.latestCreatedTokenValue || "";
   }
 
   async function handleCopyAgentPromptFromSettings() {
-    const tokenValue = await ensureAgentPromptToken();
     const computed = getComputed();
-    if (!tokenValue) {
-      state.agentPromptCopyFeedback = "Sign in and create an agent token first.";
-      state.agentPromptCopyFeedbackTone = "error";
-      render();
-      return;
-    }
     if (isProjectAgentPromptPreset(state.agentPromptPreset) && !computed.selectedAgentPromptProject) {
       state.agentPromptCopyFeedback = "Select a project for this prompt.";
       state.agentPromptCopyFeedbackTone = "error";
       render();
       return;
     }
-    const promptText = buildAgentPromptText(computed.apiBaseUrl, tokenValue, {
-      preset: state.agentPromptPreset,
-      ownerHandle: state.currentUserHandle,
-      project: isProjectAgentPromptPreset(state.agentPromptPreset) ? computed.selectedAgentPromptProject : null,
-    });
-    const copied = await copyToClipboard(promptText);
+    const copied = await copyToClipboard(computed.promptTextValue);
     state.agentPromptCopyFeedback = copied ? "Agent prompt copied." : "Copy failed. Please copy manually.";
     state.agentPromptCopyFeedbackTone = copied ? "success" : "error";
     render();
@@ -3076,18 +3046,14 @@
     state.projectAgentPromptCopyFeedbackTone = "";
     render();
     try {
-      const tokenValue = await ensureAgentPromptToken();
-      if (!tokenValue) {
-        throw new Error("Agent token could not be loaded.");
-      }
-      const copied = await copyToClipboard(buildProjectAgentPromptText(project, tokenValue));
+      const copied = await copyToClipboard(buildProjectAgentPromptText(project));
       if (getComputed().selectedProject?.id === project.id) {
         state.projectAgentPromptCopyFeedback = copied ? "Prompt copied." : "Copy failed. Please copy manually.";
         state.projectAgentPromptCopyFeedbackTone = copied ? "success" : "error";
       }
     } catch {
       if (getComputed().selectedProject?.id === project.id) {
-        state.projectAgentPromptCopyFeedback = "Agent token could not be loaded. Please try again.";
+        state.projectAgentPromptCopyFeedback = "Copy failed. Please copy manually.";
         state.projectAgentPromptCopyFeedbackTone = "error";
       }
     } finally {
@@ -3200,6 +3166,11 @@
       render();
       return;
     }
+    drafts.clear();
+    state.messages = [];
+    state.currentUserId = null;
+    state.isAuthenticated = false;
+    state.latestCreatedTokenValue = "";
     window.location.assign("/");
   }
 
@@ -3445,39 +3416,56 @@
     }
   }
 
-  async function handlePostComment() {
-    const selectedIssue = getComputed().selectedIssue;
-    if (!state.isAuthenticated) {
-      state.commentFeedback = "Please log in to post a comment.";
-      render();
-      return;
-    }
-    if (!selectedIssue?.id || !state.commentDraft.trim()) {
-      return;
-    }
-    state.isCommentSubmitting = true;
-    state.commentFeedback = "";
+  async function sendDraft(draft, url, fields, successText) {
+    const body = draft.body.trim();
+    if (draft.sending || !body) return null;
+    draft.sending = true;
+    draft.feedback = "Sending...";
+    draft.tone = "";
     render();
     try {
-      const response = await fetch(`/api/issues/${selectedIssue.id}/comments`, {
+      const response = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
-        body: JSON.stringify({ body: state.commentDraft.trim() }),
+        headers: privateWriteHeaders(),
+        body: JSON.stringify({ ...fields, body }),
       });
-      const responsePayload = await jsonOrEmpty(response);
+      const data = await jsonOrEmpty(response);
       if (!response.ok) {
-        state.commentFeedback = detailFromPayload(responsePayload, "Comment could not be posted.");
-        return;
+        draft.feedback = detailFromPayload(data, "Could not send. Check the conversation before trying again.");
+        draft.tone = "error";
+        return null;
       }
-      state.commentDraft = "";
-      state.comments = [...state.comments, responsePayload];
-      state.issues = state.issues.map((issue) =>
-        issue.id === selectedIssue.id ? { ...issue, comments_count: Number(issue.comments_count || 0) + 1 } : issue,
-      );
-      setStatus("Comment posted.");
+      if (!data.id) throw new Error();
+      draft.body = "";
+      draft.senderName = "";
+      draft.senderEmail = "";
+      draft.feedback = successText;
+      draft.tone = "success";
+      return data;
+    } catch {
+      draft.feedback = "Delivery unconfirmed. Check before sending again.";
+      draft.tone = "error";
+      return null;
     } finally {
-      state.isCommentSubmitting = false;
+      draft.sending = false;
       render();
+    }
+  }
+
+  async function handlePostComment(key) {
+    const issueId = getComputed().selectedIssue?.id;
+    if (!state.isAuthenticated || state.view !== "issues" || !state.isIssueDetailOpen || !issueId) return;
+    const draft = draftFor("comment", issueId);
+    if (draft.key !== key) return;
+    const comment = await sendDraft(draft, `/api/issues/${issueId}/comments`, {}, "Comment posted.");
+    if (!comment || drafts.get(key) !== draft) return;
+    state.issues = state.issues.map((issue) =>
+      issue.id === issueId ? { ...issue, comments_count: Number(issue.comments_count || 0) + 1 } : issue,
+    );
+    if (state.loadedCommentsIssueId === issueId) {
+      if (!state.comments.some((item) => item.id === comment.id)) state.comments.push(comment);
+      render();
+      await refreshComments(issueId);
     }
   }
 
@@ -3488,6 +3476,7 @@
       render();
       return;
     }
+    if (!selectedIssue || state.editingCommentId !== commentId || state.isCommentEditSubmitting) return;
     const body = state.commentEditDraft.trim();
     if (!body) {
       state.commentEditFeedback = "Comment body is required.";
@@ -3500,10 +3489,11 @@
     try {
       const response = await fetch(`/api/issues/${selectedIssue.id}/comments/${commentId}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
+        headers: privateWriteHeaders(),
         body: JSON.stringify({ body }),
       });
       const responsePayload = await jsonOrEmpty(response);
+      if (state.loadedCommentsIssueId !== selectedIssue.id || state.editingCommentId !== commentId) return;
       if (!response.ok) {
         state.commentEditFeedback = detailFromPayload(responsePayload, "Comment could not be updated.");
         return;
@@ -3519,114 +3509,42 @@
     }
   }
 
-  async function handleSubmitContact() {
-    const trimmedBody = state.contactBody.trim();
-    if (!trimmedBody) {
-      state.contactFeedback = "Message body is required.";
-      state.contactFeedbackTone = "error";
+  async function handleSubmitContact(key) {
+    const draft = contactDraft();
+    const owner = normalizeHandle(state.ownerHandle);
+    if (!state.isContactOpen || !owner || draft.key !== key || draft.sending) return;
+    const fields = {};
+    if (state.selectedProjectSlug) fields.project_slug = state.selectedProjectSlug;
+    if (!state.isAuthenticated) {
+      fields.sender_name = draft.senderName.trim();
+      fields.sender_email = draft.senderEmail.trim();
+    }
+    if (!draft.body.trim() || (!state.isAuthenticated && (!fields.sender_name || !fields.sender_email))) {
+      draft.feedback = !draft.body.trim() ? "Message body is required." : "Name and email are required.";
+      draft.tone = "error";
       render();
       return;
     }
-    const payload = { body: trimmedBody };
-    if (state.selectedProjectSlug) {
-      payload.project_slug = state.selectedProjectSlug;
-    }
-    if (!state.isAuthenticated) {
-      const trimmedName = state.contactSenderName.trim();
-      const trimmedEmail = state.contactSenderEmail.trim();
-      if (!trimmedName || !trimmedEmail) {
-        state.contactFeedback = "Name and email are required.";
-        state.contactFeedbackTone = "error";
-        render();
-        return;
-      }
-      payload.sender_name = trimmedName;
-      payload.sender_email = trimmedEmail;
-    }
-    state.isContactSubmitting = true;
-    state.contactFeedback = "Sending...";
-    state.contactFeedbackTone = "";
-    render();
-    try {
-      const response = await fetch(`/api/owners/${encodeURIComponent(state.ownerHandle)}/messages`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
-        body: JSON.stringify(payload),
-      });
-      const data = await jsonOrEmpty(response);
-      if (!response.ok) {
-        state.contactFeedback = detailFromPayload(data, "Message could not be sent.");
-        state.contactFeedbackTone = "error";
-        return;
-      }
-      state.contactFeedback = "Message sent.";
-      state.contactFeedbackTone = "success";
-      state.contactBody = "";
-      state.contactSenderName = "";
-      state.contactSenderEmail = "";
-      setTimeout(() => {
-        state.isContactOpen = false;
-        state.contactFeedback = "";
-        state.contactFeedbackTone = "";
-        render();
-      }, 500);
-    } finally {
-      state.isContactSubmitting = false;
+    const result = await sendDraft(draft, `/api/owners/${encodeURIComponent(owner)}/messages`, fields, "Message sent.");
+    if (result && state.isContactOpen && contactDraft() === draft) {
+      state.isContactOpen = false;
+      draft.feedback = "";
       render();
     }
   }
 
-  async function handleSendDirectMessage() {
+  async function handleSendDirectMessage(key) {
     const computed = getComputed();
-    if (!state.isAuthenticated) {
-      openAuth("signIn");
-      return;
-    }
-    const correspondentHandle = normalizeHandle(computed.selectedMessageHandle);
-    if (!correspondentHandle) {
-      state.messageComposerFeedback = "Select a user to start a conversation.";
-      state.messageComposerFeedbackTone = "error";
-      render();
-      return;
-    }
-    if (correspondentHandle === normalizeHandle(state.currentUserHandle)) {
-      state.messageComposerFeedback = "You cannot message yourself.";
-      state.messageComposerFeedbackTone = "error";
-      render();
-      return;
-    }
-    const body = state.messageComposerBody.trim();
-    if (!body) {
-      state.messageComposerFeedback = "Message body is required.";
-      state.messageComposerFeedbackTone = "error";
-      render();
-      return;
-    }
-    state.isMessageComposerSubmitting = true;
-    state.messageComposerFeedback = "Sending...";
-    state.messageComposerFeedbackTone = "";
+    const handle = normalizeHandle(computed.selectedMessageHandle);
+    if (state.view !== "messages" || !computed.canSendDirectMessage || !isValidHandle(handle)) return;
+    const draft = draftFor("message", state.selectedMessageThreadId);
+    if (draft.key !== key || state.selectedMessageThreadId !== messageThreadIdFromHandle(handle)) return;
+    const actor = state.currentUserId;
+    const message = await sendDraft(draft, `/api/owners/${encodeURIComponent(handle)}/messages`, {}, "Message sent.");
+    if (!message || actor !== state.currentUserId || drafts.get(key) !== draft) return;
+    if (!state.messages.some((item) => item.id === message.id)) state.messages.unshift(message);
     render();
-    try {
-      const response = await fetch(`/api/owners/${encodeURIComponent(correspondentHandle)}/messages`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
-        body: JSON.stringify({ body }),
-      });
-      const data = await jsonOrEmpty(response);
-      if (!response.ok) {
-        state.messageComposerFeedback = detailFromPayload(data, "Message could not be sent.");
-        state.messageComposerFeedbackTone = "error";
-        return;
-      }
-      state.messageComposerBody = "";
-      state.messageComposerFeedback = "Message sent.";
-      state.messageComposerFeedbackTone = "success";
-      setMessagesThreadAndHistory(messageThreadIdFromHandle(correspondentHandle), true);
-      await refreshMessages();
-    } finally {
-      state.isMessageComposerSubmitting = false;
-      render();
-    }
+    if (state.isMessagesLoading) await refreshMessages();
   }
 
   async function handleSubmitNewIssue() {
@@ -3712,49 +3630,62 @@
     }
   }
 
-  async function handleRefreshAgentToken() {
-    const computed = getComputed();
-    if (!state.isAuthenticated) {
-      openAuth("signIn");
-      return;
+  async function changeToken(action, id) {
+    if (!tokenContext || !state.tokenStatusReady || state.isApiTokensLoading || state.isAgentRefreshSubmitting) return;
+    const token = state.apiTokens.find((item) => item.id === Number(id));
+    const revoke = action === "revoke";
+    if (action === "connect" ? state.apiTokens.length : !token) return;
+    if (!revoke && state.view !== "settingsConnectAgent") return;
+    const access = state.tokenWriteAccess ? "read and write" : "read-only";
+    if (token) {
+      const message = revoke
+        ? `Revoke ${token.name} (${token.token_prefix}…)? Integrations using it will stop working.`
+        : `Replace ${token.token_prefix}… with a ${access} token? The old token will stop working immediately.`;
+      if (!window.confirm(message)) return;
     }
+    const request = ++tokenRequest;
     state.isAgentRefreshSubmitting = true;
+    state.latestCreatedTokenValue = "";
     state.apiTokenFeedback = "";
-    state.apiTokenFeedbackTone = "";
     render();
     try {
-      await ensureCsrfCookie();
-      const response = await fetch("/api/auth/agent-token/refresh", {
-        method: "POST",
-        headers: { "X-CSRFToken": csrfTokenFromCookie() },
+      const url = revoke
+        ? `/api/auth/tokens/${token.id}?expected_prefix=${encodeURIComponent(token.token_prefix)}`
+        : `/api/auth/agent-token/${action}`;
+      const response = await fetch(url, {
+        method: revoke ? "DELETE" : "POST",
+        headers: privateWriteHeaders(),
+        body: revoke ? undefined : JSON.stringify({ can_write: state.tokenWriteAccess, expected_prefix: token?.token_prefix }),
       });
-      const data = await jsonOrEmpty(response);
+      const data = revoke && response.ok ? null : await jsonOrEmpty(response);
+      if (request !== tokenRequest) return;
       if (!response.ok) {
-        state.apiTokenFeedback = detailFromPayload(data, "Token refresh failed.");
+        state.tokenStatusReady = false;
+        state.apiTokenFeedback = detailFromPayload(data, "Could not update the token. Reload its status.");
         state.apiTokenFeedbackTone = "error";
         return;
       }
-      const tokenRow = {
-        id: data.id,
-        name: data.name,
-        can_write: Boolean(data.can_write),
-        token_prefix: data.token_prefix,
-        created_at: data.created_at,
-        last_used_at: data.last_used_at,
-      };
-      const tokenValue = String(data.token || "");
-      state.apiTokens = [tokenRow];
-      if (tokenValue) {
-        writeStoredAgentToken(state.currentUserHandle, tokenValue);
-        state.apiTokenSecrets = { ...state.apiTokenSecrets, [tokenRow.id]: tokenValue };
+      if (revoke) {
+        state.apiTokens = state.apiTokens.filter((item) => item.id !== token.id);
+        state.tokenWriteAccess = false;
+        state.apiTokenFeedback = "Token revoked.";
+        state.apiTokenFeedbackTone = "success";
+      } else {
+        if (!data.token || !data.id) throw new Error();
+        state.apiTokens = [tokenMetadata(data)];
+        state.tokenWriteAccess = Boolean(data.can_write);
+        state.latestCreatedTokenValue = data.token;
       }
-      state.latestCreatedTokenValue = tokenValue;
-      state.agentPromptValue = buildAgentPromptText(computed.apiBaseUrl, tokenValue);
-      state.apiTokenFeedback = "Agent token refreshed.";
-      state.apiTokenFeedbackTone = "success";
+    } catch {
+      if (request !== tokenRequest) return;
+      state.tokenStatusReady = false;
+      state.apiTokenFeedback = "Change unconfirmed. Reload token status before trying again.";
+      state.apiTokenFeedbackTone = "error";
     } finally {
-      state.isAgentRefreshSubmitting = false;
-      render();
+      if (request === tokenRequest) {
+        state.isAgentRefreshSubmitting = false;
+        render();
+      }
     }
   }
 
@@ -4183,6 +4114,17 @@
   function handleInput(event) {
     const target = event.target;
     const bind = target?.dataset?.bind;
+    if (target?.dataset?.draft) {
+      const draft = drafts.get(target.dataset.draft);
+      if (!draft || draft.sending) return;
+      const field = target.dataset.field || "body";
+      if (!["body", "senderName", "senderEmail"].includes(field)) return;
+      draft[field] = target.value;
+      draft.feedback = "";
+      draft.tone = "";
+      render();
+      return;
+    }
     if (!bind || !(bind in state)) {
       return;
     }
@@ -4463,7 +4405,7 @@
         });
         break;
       case "post-comment":
-        handlePostComment();
+        handlePostComment(element.dataset.draft);
         break;
       case "edit-comment": {
         const comment = state.comments.find((item) => item.id === Number(element.dataset.id));
@@ -4496,12 +4438,13 @@
         break;
       case "close-contact":
         state.isContactOpen = false;
-        state.contactFeedback = "";
-        state.contactFeedbackTone = "";
         render();
         break;
       case "submit-contact":
-        handleSubmitContact();
+        handleSubmitContact(element.dataset.draft);
+        break;
+      case "back-to-messages":
+        setMessagesThreadAndHistory("", true);
         break;
       case "select-message-thread":
         setMessagesThreadAndHistory(element.dataset.thread || "");
@@ -4510,7 +4453,7 @@
         refreshMessages();
         break;
       case "send-direct-message":
-        handleSendDirectMessage();
+        handleSendDirectMessage(element.dataset.draft);
         break;
       case "settings-nav":
         setSettingsSectionAndHistory(element.dataset.section || "general");
@@ -4519,10 +4462,24 @@
         copyValueAndNotify(computed.apiBaseUrl, "Base URL copied.");
         break;
       case "copy-agent-token":
-        copyValueAndNotify(computed.activeAgentTokenSecret, "Token copied.");
+        if (state.latestCreatedTokenValue) copyValueAndNotify(state.latestCreatedTokenValue, "Token copied.");
+        break;
+      case "dismiss-agent-token":
+        state.latestCreatedTokenValue = "";
+        state.apiTokenFeedback = "";
+        render();
+        break;
+      case "reload-tokens":
+        refreshApiTokens();
+        break;
+      case "create-agent-token":
+        changeToken("connect");
         break;
       case "refresh-agent-token":
-        handleRefreshAgentToken();
+        changeToken("refresh", element.dataset.id);
+        break;
+      case "revoke-token":
+        changeToken("revoke", element.dataset.id);
         break;
       case "select-agent-prompt-preset":
         state.agentPromptPreset = normalizeAgentPromptPreset(element.dataset.preset);
@@ -4550,9 +4507,6 @@
         if (computed.selectedIssue && computed.selectedProject) {
           handleCopyIssueAgentPrompt(computed.selectedIssue, computed.selectedProject);
         }
-        break;
-      case "copy-api-token":
-        copyValueAndNotify(state.apiTokenSecrets[element.dataset.id], "Token copied.");
         break;
       case "select-embed-widget-code-tab":
         state.embedWidgetCodeTab = element.dataset.tab === "agent" ? "agent" : "script";
@@ -4653,8 +4607,6 @@
     }
     if (modalName === "contact") {
       state.isContactOpen = false;
-      state.contactFeedback = "";
-      state.contactFeedbackTone = "";
     }
     if (modalName === "upgrade") {
       state.isUpgradePlanOpen = false;
@@ -4687,7 +4639,7 @@
       } else if (!state.isRouteNotFound && state.view === "productSpec") {
         await refreshProjectSpec();
       } else if (!state.isRouteNotFound && state.view === "projectSettings") {
-        await Promise.all([refreshProjectSpec(), refreshSpecProposals(), refreshProjectSettingsTab()]);
+        await Promise.all([refreshProjectSpec(), refreshSpecProposals()]);
       }
       return;
     }
@@ -4710,7 +4662,18 @@
     }
   }
 
+  window.addEventListener("pagehide", () => {
+    tokenRequest++;
+    state.latestCreatedTokenValue = "";
+    drafts.clear();
+    if (state.view === "settingsConnectAgent") render();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) window.location.reload();
+  });
+
   async function init() {
+    removeLegacyAgentSecrets();
     applyRouteToState();
     state.authMode = initialAuthModeFromRoute();
     render();
@@ -4718,6 +4681,7 @@
       await refreshSession();
     } catch {
       state.isAuthenticated = false;
+      state.currentUserId = null;
       state.currentUserHandle = "";
       state.currentUserAvatarUrl = "";
     }

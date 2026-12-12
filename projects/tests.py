@@ -1537,7 +1537,11 @@ class EmbedWidgetTest(TestCase):
         verify_url = f"/embed/submissions/{raw_token}/verify/"
 
         first = self.client.post(verify_url)
+        self.client.logout()
+        self.assertEqual(self.client.get(verify_url).status_code, 302)
+        self.assertNotIn("_auth_user_id", self.client.session)
         second = self.client.post(verify_url)
+        self.assertNotIn("_auth_user_id", self.client.session)
 
         self.assertEqual(first.status_code, 302)
         self.assertEqual(second.status_code, 302)

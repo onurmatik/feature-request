@@ -1,7 +1,10 @@
 from django.conf import settings
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from ninja import Router, Schema
 from ninja.errors import HttpError
+from ninja.security import SessionAuth
+from pydantic import StrictBool
 
 import stripe
 
@@ -31,7 +34,12 @@ class BillingCheckoutOut(Schema):
 
 class ApiTokenCreateIn(Schema):
     name: str = "Agent token"
-    can_write: bool = True
+    can_write: StrictBool = False
+
+
+class AgentTokenOptions(Schema):
+    can_write: StrictBool | None = None
+    expected_prefix: str | None = None
 
 
 class ApiTokenOut(Schema):
@@ -63,6 +71,18 @@ class AgentTokenConnectOut(ApiTokenCreateOut):
 
 
 FEATURE_REQUEST_SKILL_PATH = "/.agents/skills/feature-request/SKILL.md"
+
+
+class TokenManagementAuth(SessionAuth):
+    """Only a CSRF-checked browser session may manage credentials."""
+
+    def authenticate(self, request, key):
+        if getattr(request, "api_token", None) or request.headers.get("Authorization"):
+            raise HttpError(403, "Use a signed-in browser session to manage tokens.")
+        return super().authenticate(request, key)
+
+
+token_management_auth = TokenManagementAuth()
 
 
 def _require_auth_user(request):
@@ -115,24 +135,22 @@ def _api_token_to_dict(api_token: ApiToken):
     }
 
 
-def _agent_prompt(request, raw_token: str):
+def _agent_prompt(request):
     base_url = request.build_absolute_uri("/").rstrip("/")
     skills_url = request.build_absolute_uri(FEATURE_REQUEST_SKILL_PATH)
     return "\n\n".join(
         [
             "Use the FeatureRequest skill for read-only portfolio triage.",
-            f"API token: {raw_token}",
             f"Base URL: {base_url}",
             f"Skill catalog: {skills_url}",
             (
-                "Use Authorization: Bearer <API token> for API calls. "
-                "If this token is already provided, do not call the agent-token connect/refresh endpoints; "
-                "those endpoints are only for web-session onboarding."
+                "Use Authorization: Bearer <API token> with a separately configured read-only API token. "
+                "Never put credentials in prompts or call token management endpoints."
             ),
             (
                 "Default scope: read all projects owned by the authenticated user with GET /api/projects, "
                 "then produce Queue Snapshot, Priority Decisions, Active Follow-ups, Risks and Blockers, "
-                "and Next Checkpoint. Do not make write calls unless the user explicitly asks."
+                "and Next Checkpoint. Do not make write calls."
             ),
         ]
     )
@@ -220,7 +238,7 @@ def list_api_tokens(request):
     return [_api_token_to_dict(token) for token in tokens]
 
 
-@router.post("/auth/tokens", response={201: ApiTokenCreateOut})
+@router.post("/auth/tokens", auth=token_management_auth, response={201: ApiTokenCreateOut})
 def create_api_token(request, payload: ApiTokenCreateIn):
     user = _require_auth_user(request)
     token, raw_token = ApiToken.issue(
@@ -234,15 +252,17 @@ def create_api_token(request, payload: ApiTokenCreateIn):
     return 201, response
 
 
-@router.delete("/auth/tokens/{token_id}", response={204: None})
-def revoke_api_token(request, token_id: int):
-    user = _require_auth_user(request)
+@router.delete("/auth/tokens/{token_id}", auth=token_management_auth, response={204: None})
+@transaction.atomic
+def revoke_api_token(request, token_id: int, expected_prefix: str | None = None):
+    user = _lock_token_owner(request)
     token = get_object_or_404(
         ApiToken,
         id=token_id,
         user=user,
         revoked_at__isnull=True,
     )
+    _check_token_prefix(token, expected_prefix)
     token.revoke()
     return 204, None
 
@@ -250,36 +270,48 @@ def revoke_api_token(request, token_id: int):
 @router.get("/auth/agent-token", response=AgentTokenStatusOut)
 def get_agent_token_status(request):
     user = _require_auth_user(request)
-    token, _raw_token, _created = ApiToken.ensure_agent_token(user)
-
-    payload = _api_token_to_dict(token)
-    payload["exists"] = True
-    return AgentTokenStatusOut(**payload)
-
-
-@router.post("/auth/agent-token/connect", response=AgentTokenConnectOut)
-def connect_agent_token(request):
-    user = _require_auth_user(request)
-    token, raw_token, created = ApiToken.ensure_agent_token(user)
-    if not raw_token:
-        raw_token = token.rotate_secret()
-
-    payload = _api_token_to_dict(token)
-    payload["token"] = raw_token
-    payload["created"] = created
-    payload["prompt"] = _agent_prompt(request, raw_token)
-    return AgentTokenConnectOut(**payload)
+    token = ApiToken.resolve_active_agent(user)
+    if token is None:
+        return AgentTokenStatusOut(exists=False)
+    return AgentTokenStatusOut(exists=True, **_api_token_to_dict(token))
 
 
-@router.post("/auth/agent-token/refresh", response=AgentTokenConnectOut)
-def refresh_agent_token(request):
-    user = _require_auth_user(request)
-    token, raw_token, created = ApiToken.ensure_agent_token(user)
-    if not raw_token:
-        raw_token = token.rotate_secret()
+def _lock_token_owner(request):
+    # Serialize create, rotate and revoke even when there is no token row yet.
+    return User.objects.select_for_update(of=("self",)).get(pk=request.user.pk)
 
-    payload = _api_token_to_dict(token)
-    payload["token"] = raw_token
-    payload["created"] = created
-    payload["prompt"] = _agent_prompt(request, raw_token)
-    return AgentTokenConnectOut(**payload)
+
+def _check_token_prefix(token, expected_prefix):
+    if expected_prefix is not None and token.token_prefix != expected_prefix:
+        raise HttpError(409, "This token changed. Reload settings and try again.")
+
+
+@router.post("/auth/agent-token/connect", auth=token_management_auth, response=AgentTokenConnectOut)
+@transaction.atomic
+def connect_agent_token(request, payload: AgentTokenOptions | None = None):
+    user = _lock_token_owner(request)
+    if ApiToken.resolve_active_agent(user):
+        raise HttpError(409, "An agent token already exists. Rotate it explicitly to replace it.")
+    token, secret = ApiToken.issue(
+        user=user,
+        name=ApiToken.AGENT_TOKEN_NAME,
+        can_write=bool(payload and payload.can_write),
+        is_agent=True,
+    )
+    return AgentTokenConnectOut(
+        **_api_token_to_dict(token), token=secret, created=True, prompt=_agent_prompt(request),
+    )
+
+
+@router.post("/auth/agent-token/refresh", auth=token_management_auth, response=AgentTokenConnectOut)
+@transaction.atomic
+def refresh_agent_token(request, payload: AgentTokenOptions | None = None):
+    user = _lock_token_owner(request)
+    token = ApiToken.resolve_active_agent(user)
+    if token is None:
+        raise HttpError(404, "Create an agent token first.")
+    _check_token_prefix(token, payload.expected_prefix if payload else None)
+    secret = token.rotate_secret(can_write=payload.can_write if payload else None)
+    return AgentTokenConnectOut(
+        **_api_token_to_dict(token), token=secret, created=False, prompt=_agent_prompt(request),
+    )

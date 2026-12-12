@@ -173,11 +173,7 @@ def embed_submission_verify(request, token):
         )
 
     if submission.issue_id:
-        login(
-            request,
-            submission.issue.author,
-            backend=settings.AUTHENTICATION_BACKENDS[0],
-        )
+        # Reopening a published submission may show its public issue, never log in again.
         return redirect(
             f"/{submission.project.owner.handle}/{submission.project.slug}/issues/{submission.issue_id}/"
         )
@@ -232,7 +228,6 @@ def embed_submission_verify(request, token):
         )
         if locked.issue_id:
             issue = locked.issue
-            user = issue.author
         elif locked.expires_at <= timezone.now():
             return _verification_response(
                 request,
@@ -300,8 +295,9 @@ def embed_submission_verify(request, token):
                 ]
             )
 
-    login(request, user, backend=settings.AUTHENTICATION_BACKENDS[0])
     if created_issue:
+        if user.is_active:
+            login(request, user, backend=settings.AUTHENTICATION_BACKENDS[0])
         try:
             from .api import _notify_owner_on_new_issue
 

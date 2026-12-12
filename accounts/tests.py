@@ -1,11 +1,15 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest import skipUnless
 from unittest.mock import patch
 
 from botocore.exceptions import ClientError
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail
-from django.test import TestCase
+from django.db import connection, connections
+from django.test import Client, TestCase, TransactionTestCase
 from sesame.utils import get_query_string
 
 from .models import ApiToken
@@ -101,7 +105,7 @@ class AuthEntryApiTest(TestCase):
             get_user_model().objects.filter(email__iexact="new-user@example.com").exists()
         )
         user = get_user_model().objects.get(email__iexact="new-user@example.com")
-        self.assertIsNotNone(ApiToken.resolve_active_agent(user))
+        self.assertFalse(ApiToken.objects.filter(user=user).exists())
 
         me_response = self.client.get("/auth/me")
         self.assertEqual(me_response.status_code, 200)
@@ -260,78 +264,154 @@ class AgentTokenApiTest(TestCase):
 
     def test_agent_token_endpoints_require_authentication(self):
         self.assertEqual(self.client.get("/api/auth/agent-token").status_code, 401)
-        self.assertEqual(self.client.post("/api/auth/agent-token/connect").status_code, 401)
-        self.assertEqual(self.client.post("/api/auth/agent-token/refresh").status_code, 401)
+        self.assertEqual(self.client.generic("POST", "/api/auth/agent-token/connect").status_code, 401)
+        self.assertEqual(self.client.generic("POST", "/api/auth/agent-token/refresh").status_code, 401)
 
-    def test_connect_creates_agent_token_and_returns_prompt(self):
+    def test_status_is_read_only_and_signals_missing_token(self):
         self.client.force_login(self.user)
-        response = self.client.post("/api/auth/agent-token/connect")
+        response = self.client.get("/api/auth/agent-token")
         self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["exists"])
+        self.assertFalse(ApiToken.objects.exists())
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(self.client.generic("POST", "/api/auth/agent-token/refresh").status_code, 404)
+        self.assertFalse(ApiToken.objects.exists())
 
+    def test_connect_creates_read_only_token_once_without_putting_it_in_prompt(self):
+        self.client.force_login(self.user)
+        response = self.client.generic("POST", "/api/auth/agent-token/connect")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
         payload = response.json()
         self.assertTrue(payload["created"])
-        self.assertTrue(payload["can_write"])
+        self.assertFalse(payload["can_write"])
         self.assertTrue(payload["token"].startswith("fr_"))
-        self.assertIn(payload["token"], payload["prompt"])
+        self.assertFalse(payload["token"] in payload["prompt"])
         self.assertIn("read-only portfolio triage", payload["prompt"])
         self.assertIn("Authorization: Bearer <API token>", payload["prompt"])
         self.assertIn("GET /api/projects", payload["prompt"])
         self.assertIn("/.agents/skills/feature-request/SKILL.md", payload["prompt"])
 
-        token = ApiToken.resolve_active_agent(self.user)
-        self.assertIsNotNone(token)
-        self.assertTrue(token.is_agent)
-        self.assertTrue(token.can_write)
+        status = self.client.get("/api/auth/agent-token").json()
+        self.assertTrue(status["exists"])
+        self.assertFalse(status["can_write"])
+        self.assertNotIn("token", status)
+        self.assertEqual(self.client.generic("POST", "/api/auth/agent-token/connect").status_code, 409)
+        self.assertEqual(ApiToken.objects.count(), 1)
+        self.assertFalse(ApiToken.resolve_active(payload["token"]).can_write)
+        self.client.logout()
+        read_only = {"HTTP_AUTHORIZATION": f"Bearer {payload['token']}"}
+        self.assertEqual(self.client.get("/api/projects", **read_only).status_code, 200)
+        self.assertEqual(self.client.post("/api/projects", **read_only).status_code, 403)
 
-    def test_connect_rotates_existing_agent_token_without_new_row(self):
+    def test_agent_token_rotation_preserves_permissions_and_rejects_stale_actions(self):
         self.client.force_login(self.user)
-        first = self.client.post("/api/auth/agent-token/connect")
-        self.assertEqual(first.status_code, 200)
-        first_payload = first.json()
-
-        first_token = ApiToken.resolve_active_agent(self.user)
-        self.assertIsNotNone(first_token)
-        first_id = first_token.id
-        first_hash = first_token.token_hash
-
-        second = self.client.post("/api/auth/agent-token/connect")
-        self.assertEqual(second.status_code, 200)
-        second_payload = second.json()
-
-        self.assertFalse(second_payload["created"])
-        self.assertNotEqual(first_payload["token"], second_payload["token"])
-        self.assertEqual(
-            ApiToken.objects.filter(user=self.user, is_agent=True, revoked_at__isnull=True).count(),
-            1,
+        first = self.client.generic("POST", "/api/auth/agent-token/connect").json()
+        rotated = self.client.generic("POST", "/api/auth/agent-token/refresh").json()
+        self.assertEqual(rotated["id"], first["id"])
+        self.assertFalse(rotated["created"])
+        self.assertFalse(rotated["can_write"])
+        self.assertIsNone(ApiToken.resolve_active(first["token"]))
+        self.assertFalse(rotated["token"] in rotated["prompt"])
+        stale = self.client.post(
+            "/api/auth/agent-token/refresh",
+            {"can_write": True, "expected_prefix": first["token_prefix"]},
+            content_type="application/json",
         )
+        self.assertEqual(stale.status_code, 409)
+        path = f"/api/auth/tokens/{first['id']}"
+        self.assertEqual(self.client.delete(f"{path}?expected_prefix={first['token_prefix']}").status_code, 409)
+        self.assertFalse(ApiToken.resolve_active(rotated["token"]).can_write)
+        changed = self.client.post(
+            "/api/auth/agent-token/refresh",
+            {"can_write": True, "expected_prefix": rotated["token_prefix"]},
+            content_type="application/json",
+        ).json()
+        self.assertTrue(changed["can_write"])
+        self.assertIsNone(ApiToken.resolve_active(rotated["token"]))
+        self.assertEqual(self.client.delete(f"{path}?expected_prefix={changed['token_prefix']}").status_code, 204)
+        self.assertIsNone(ApiToken.resolve_active(changed["token"]))
+        self.assertFalse(self.client.get("/api/auth/agent-token").json()["exists"])
 
-        rotated = ApiToken.resolve_active_agent(self.user)
-        self.assertEqual(rotated.id, first_id)
-        self.assertNotEqual(rotated.token_hash, first_hash)
-
-    def test_refresh_rotates_agent_token(self):
+    def test_agent_status_never_upgrades_or_revokes_existing_keys(self):
         self.client.force_login(self.user)
-        connect_response = self.client.post("/api/auth/agent-token/connect")
-        self.assertEqual(connect_response.status_code, 200)
-        first_payload = connect_response.json()
+        _, old = ApiToken.issue(self.user, is_agent=True, can_write=True)
+        _, current = ApiToken.issue(self.user, is_agent=True, can_write=False)
+        self.assertFalse(self.client.get("/api/auth/agent-token").json()["can_write"])
+        self.assertIsNotNone(ApiToken.resolve_active(old))
+        self.assertFalse(ApiToken.resolve_active(current).can_write)
 
-        refresh_response = self.client.post("/api/auth/agent-token/refresh")
-        self.assertEqual(refresh_response.status_code, 200)
-        second_payload = refresh_response.json()
+    def test_bearer_token_cannot_manage_credentials(self):
+        token, secret = ApiToken.issue(self.user, is_agent=True, can_write=True)
+        headers = {"HTTP_AUTHORIZATION": f"Bearer {secret}"}
+        for path in ("/api/auth/agent-token/connect", "/api/auth/agent-token/refresh", "/api/auth/tokens"):
+            response = self.client.post(path, {}, content_type="application/json", **headers)
+            self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/auth/tokens/{token.id}", **headers).status_code, 403)
+        self.assertIsNotNone(ApiToken.resolve_active(secret))
+        self.assertEqual(ApiToken.objects.count(), 1)
 
-        self.assertNotEqual(first_payload["token"], second_payload["token"])
-        self.assertEqual(first_payload["id"], second_payload["id"])
-        self.assertFalse(second_payload["created"])
-
-    def test_status_auto_creates_agent_token(self):
+    def test_bearer_writes_never_fall_back_to_session_permissions(self):
         self.client.force_login(self.user)
+        token, secret = ApiToken.issue(self.user)
+        self.assertFalse(token.can_write)
+        response = self.client.post(
+            "/api/projects", {"name": "Mixed credentials"}, content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {secret}",
+        )
+        self.assertEqual(response.status_code, 403)
 
-        response = self.client.get("/api/auth/agent-token")
-        self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertTrue(payload["exists"])
-        self.assertTrue(payload["can_write"])
-        self.assertEqual(payload["name"], ApiToken.AGENT_TOKEN_NAME)
+    def test_drafts_cannot_be_sent_after_switching_accounts(self):
+        self.client.force_login(self.user)
+        for path in ("/api/owners/recipient/messages", "/api/issues/42/comments"):
+            with self.subTest(path=path):
+                response = self.client.post(
+                    path, {"body": "Draft"}, content_type="application/json",
+                    HTTP_X_FEATUREREQUEST_ACTOR=str(self.user.pk + 1),
+                )
+                self.assertEqual(response.status_code, 409)
+
+    def test_web_token_changes_require_csrf_and_matching_actor(self):
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.user)
+        path = "/api/auth/agent-token/connect"
+        self.assertEqual(client.post(path).status_code, 403)
+        csrf = client.get("/auth/me").cookies["csrftoken"].value
+        headers = {"HTTP_X_CSRFTOKEN": csrf, "HTTP_X_FEATUREREQUEST_ACTOR": str(self.user.pk + 1)}
+        self.assertEqual(client.post(path, **headers).status_code, 409)
+        self.assertFalse(ApiToken.objects.exists())
+        headers["HTTP_X_FEATUREREQUEST_ACTOR"] = str(self.user.pk)
+        result = client.post(path, {"can_write": True}, content_type="application/json", **headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(result.json()["can_write"])
+        self.assertEqual(client.post("/api/auth/agent-token/refresh").status_code, 403)
+        self.assertEqual(client.delete(f"/api/auth/tokens/{result.json()['id']}").status_code, 403)
+        ordinary = client.post("/api/auth/tokens", {}, content_type="application/json", **headers)
+        self.assertEqual(ordinary.status_code, 201)
+        self.assertIn("no-store", ordinary["Cache-Control"])
+        self.assertFalse(ordinary.json()["can_write"])
+
+
+@skipUnless(connection.vendor == "postgresql", "Row-lock concurrency requires PostgreSQL.")
+class AgentTokenConcurrencyTest(TransactionTestCase):
+    def test_two_tabs_can_create_only_one_agent_token(self):
+        user = get_user_model().objects.create_user(email="agent-race@example.com", handle="agent_race")
+        clients = [Client(), Client()]
+        for client in clients:
+            client.force_login(user)
+        ready = Barrier(2)
+
+        def connect(client):
+            try:
+                ready.wait(timeout=10)
+                return client.generic("POST", "/api/auth/agent-token/connect").status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(connect, clients))
+        self.assertCountEqual(statuses, [200, 409])
+        self.assertEqual(ApiToken.objects.filter(user=user, is_agent=True).count(), 1)
 
 
 class SkillCatalogApiTest(TestCase):

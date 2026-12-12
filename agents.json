@@ -482,10 +482,10 @@
       "name": "create_api_token",
       "method": "POST",
       "path": "/api/auth/tokens",
-      "auth": "session_or_token",
+      "auth": "session",
       "required_body": {
         "name": "string (optional)",
-        "can_write": "boolean (optional, default true)"
+        "can_write": "boolean (optional, default false)"
       },
       "description": "Create API token; full token shown once at creation.",
       "sensitive_output": [
@@ -496,8 +496,8 @@
       "name": "revoke_api_token",
       "method": "DELETE",
       "path": "/api/auth/tokens/{token_id}",
-      "auth": "session_or_token",
-      "description": "Revoke a token by id."
+      "auth": "session",
+      "description": "Revoke a token by id. The optional expected_prefix query parameter guards against a changed token."
     },
     {
       "name": "get_agent_token_status",
@@ -510,22 +510,20 @@
       "name": "connect_agent_token",
       "method": "POST",
       "path": "/api/auth/agent-token/connect",
-      "auth": "session_or_token",
-      "description": "Create agent token if missing, otherwise rotate and return fresh token + prompt.",
+      "auth": "session",
+      "description": "Create an agent token with optional can_write (default false). Return 409 if one already exists. The prompt contains no credential.",
       "sensitive_output": [
-        "token",
-        "prompt"
+        "token"
       ]
     },
     {
       "name": "refresh_agent_token",
       "method": "POST",
       "path": "/api/auth/agent-token/refresh",
-      "auth": "session_or_token",
-      "description": "Rotate existing single agent token and return fresh token + prompt.",
+      "auth": "session",
+      "description": "Rotate an existing agent token. Preserve access unless can_write is specified. Optional expected_prefix guards against a changed token.",
       "sensitive_output": [
-        "token",
-        "prompt"
+        "token"
       ]
     },
     {

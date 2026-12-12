@@ -199,14 +199,18 @@ Auth/session endpoints remain outside `/api`:
 - Bearer token authentication is also supported for `/api/*`.
   - Header format:
     - `Authorization: Bearer <TOKEN>`
-  - Create/manage tokens via:
+  - Create or revoke credentials from a signed-in browser session with CSRF protection. Bearer tokens cannot manage credentials.
     - `GET /api/auth/tokens`
     - `POST /api/auth/tokens`
     - `DELETE /api/auth/tokens/{token_id}`
-  - POST body for creating a token:
-    - `{"name": "Agent token", "can_write": true}`
+  - New tokens default to read-only. Set `can_write` to `true` explicitly when write access is required.
+  - `GET /api/auth/agent-token` only checks status. Signing up, opening settings and copying prompts never issue or rotate a token.
+  - `POST /api/auth/agent-token/connect` creates the first agent token. It returns 409 when one already exists.
+  - `POST /api/auth/agent-token/refresh` replaces an existing secret and preserves permissions unless `can_write` is specified. Pass the displayed `token_prefix` as `expected_prefix` in the JSON body for rotation or as a query parameter for revocation to reject stale actions.
+  - Store the token in the integration's credential manager. Prompt presets cannot change access permissions.
   - Response includes full token once on creation (`fr_...` format). The UI stores only a preview `token_prefix` for list responses.
   - Read-only tokens (`can_write: false`) receive `403` on write methods (`POST`, `PUT`, `PATCH`, `DELETE`).
+  - Use one authentication method per write. The API returns `403` for writes with both a signed-in session and a bearer token.
 
 ### Common routes
 
