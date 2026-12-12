@@ -1136,7 +1136,6 @@ def apply_project_changes(
     url=UNSET,
     favicon_url=UNSET,
 ) -> bool:
-    persisted_slug = project.slug
     changed: list[str] = []
     for field, value in (
         ("name", name),
@@ -1150,15 +1149,7 @@ def apply_project_changes(
     if not changed:
         return False
     project.revision += 1
-    update_fields = [*changed, "revision", "updated_at"]
-    if "name" in changed:
-        update_fields.append("slug")
-    project.save(update_fields=update_fields)
-    if "name" not in changed:
-        # Project.save() computes a candidate slug on every save, while Django
-        # intentionally omits it from this partial update. Keep the in-memory
-        # projection aligned with the persisted row returned by the API.
-        project.slug = persisted_slug
+    project.save(update_fields=[*changed, "revision", "updated_at"])
     return True
 
 

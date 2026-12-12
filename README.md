@@ -342,6 +342,9 @@ Project tools:
 - `delete_project` (destructive; requires `get_project`, explicit user direction, and a matching confirmation id)
 - `list_archived_projects`, `archive_project`, `restore_project`
 
+Renaming a project keeps its original slug. Shared board, request, product scope
+and widget URLs continue to use that address.
+
 Project settings includes Archive beside Delete. Owners restore projects from
 Settings → Archived projects. Archive retains the slug and all data, hides the board
 and child content from normal web/API/MCP access, and frees active-project capacity.

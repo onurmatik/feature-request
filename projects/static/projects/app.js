@@ -195,6 +195,7 @@
     isAgentRefreshSubmitting: false,
     isContactOpen: false,
     isNewIssueOpen: false,
+    newIssueProjectId: "",
     newIssueTitle: "",
     newIssueDescription: "",
     newIssueType: "feature",
@@ -263,6 +264,8 @@
 
   // Private, per-page drafts. A late request keeps its original draft object.
   const drafts = new Map();
+  let issuesRequest = 0;
+  let pendingListRestore = null;
   let commentsRequest = 0;
   let assessmentRequest = 0;
   let messagesRequest = 0;
@@ -484,6 +487,17 @@
 
   function applyRouteToState() {
     const route = parseRoute();
+    issuesRequest++;
+    pendingListRestore = window.history?.state?.list || null;
+    // Desktop can replace the detail several times without leaving the same list.
+    if (pendingListRestore?.kind === "requests" && state.view === "issues" && state.isIssueDetailOpen &&
+        state.ownerHandle === route.ownerHandle && state.selectedProjectSlug === route.projectSlug) {
+      const list = root.querySelector('[data-list="requests"]');
+      if (list?.clientHeight) {
+        pendingListRestore = { ...pendingListRestore, top: list.scrollTop, issueId: state.selectedIssueId };
+      }
+    }
+    state.isNewIssueOpen = false;
     state.isRouteNotFound = route.kind === "notFound";
     if (route.kind === "board") {
       const nextOwnerHandle = normalizeHandle(route.ownerHandle);
@@ -505,6 +519,9 @@
         state.statusFilter = "";
         state.priorityFilter = "";
         state.searchQuery = "";
+      } else if (pendingListRestore?.kind === "requests") {
+        const { typeFilter, statusFilter, priorityFilter, searchQuery } = pendingListRestore;
+        Object.assign(state, { typeFilter, statusFilter, priorityFilter, searchQuery });
       }
       state.view = route.isProjectFormRoute ? "newProject" : route.isProjectSpecRoute ? "productSpec" : route.isProjectSettingsRoute ? "projectSettings" : "issues";
       if (route.isProjectSettingsRoute) {
@@ -965,7 +982,12 @@
   }
 
   function getComputed() {
-    const selectedProject = state.projects.find((project) => project.slug === state.selectedProjectSlug) || null;
+    const projectsById = new Map(state.projects.map((project) => [project.id, project]));
+    const selectedIssue = state.issues.find((issue) => issue.id === state.selectedIssueId) || null;
+    // Keep an aggregate list open while its detail pane uses the request's own project.
+    const selectedProject = state.view === "issues" && state.isIssueDetailOpen && !state.selectedProjectSlug
+      ? projectsById.get(selectedIssue?.project_id) || null
+      : state.projects.find((project) => project.slug === state.selectedProjectSlug) || null;
     const query = state.searchQuery.trim().toLowerCase();
     const filteredIssues = query
       ? state.issues.filter((issue) => {
@@ -974,7 +996,6 @@
           return title.includes(query) || description.includes(query);
         })
       : state.issues;
-    const selectedIssue = state.issues.find((issue) => issue.id === state.selectedIssueId) || null;
     const isOwnerViewer =
       state.isAuthenticated &&
       normalizeHandle(state.currentUserHandle) === normalizeHandle(state.ownerHandle);
@@ -1027,6 +1048,7 @@
     );
 
     return {
+      projectsById,
       selectedProject,
       filteredIssues,
       selectedIssue,
@@ -1078,26 +1100,25 @@
           correspondentName,
           correspondentEmail,
           messages: [],
-          latestMessageEpoch: 0,
-          latestMessageAt: "",
-          latestMessageText: "",
           isNewConversation: false,
         };
       existing.messages.push({ ...message, isOutgoing });
-      const parsed = safeEpoch(message.created_at);
-      if (parsed >= existing.latestMessageEpoch) {
-        existing.latestMessageEpoch = parsed;
-        existing.latestMessageAt = String(message.created_at || "");
-        existing.latestMessageText = String(message.body || "");
-      }
       grouped.set(threadId, existing);
     }
     const threads = [...grouped.values()]
-      .map((thread) => ({
-        ...thread,
-        messages: thread.messages.sort((a, b) => safeEpoch(a.created_at) - safeEpoch(b.created_at)),
-      }))
-      .sort((a, b) => b.latestMessageEpoch - a.latestMessageEpoch);
+      .map((thread) => {
+        // Multiple messages can have the same timestamp at browser precision.
+        thread.messages.sort((a, b) => safeEpoch(a.created_at) - safeEpoch(b.created_at) || a.id - b.id);
+        const latest = thread.messages.at(-1);
+        return {
+          ...thread,
+          latestMessageId: latest.id,
+          latestMessageEpoch: safeEpoch(latest.created_at),
+          latestMessageAt: latest.created_at,
+          latestMessageText: latest.body,
+        };
+      })
+      .sort((a, b) => b.latestMessageEpoch - a.latestMessageEpoch || b.latestMessageId - a.latestMessageId);
     const selectedHandle = getHandleFromThreadId(state.selectedMessageThreadId);
     const selectedThreadId = messageThreadIdFromHandle(selectedHandle);
     if (selectedThreadId && !threads.some((thread) => thread.threadId === selectedThreadId)) {
@@ -1210,7 +1231,9 @@
   }
 
   function absoluteIssueDetailUrl(issueId) {
-    return new URL(issueDetailUrl(state.ownerHandle, state.selectedProjectSlug, issueId), window.location.origin).href;
+    const issue = state.issues.find((item) => item.id === Number(issueId));
+    const project = state.projects.find((item) => item.id === issue?.project_id);
+    return new URL(issueDetailUrl(state.ownerHandle, project?.slug || state.selectedProjectSlug, issueId), window.location.origin).href;
   }
 
   function currentUserWorkspaceUrl() {
@@ -1297,6 +1320,28 @@
     tag.setAttribute(attrName, attrValue);
   }
 
+  function rememberList(kind, details = {}) {
+    const list = root.querySelector(`[data-list="${kind}"]`);
+    if (!list) return;
+    window.history.replaceState({
+      ...window.history.state,
+      list: { kind, top: list.scrollTop, ...details },
+    }, "");
+  }
+
+  function restoreList(kind) {
+    if (pendingListRestore?.kind !== kind) return;
+    const list = root.querySelector(`[data-list="${kind}"]`);
+    if (!list) return;
+    const { top, issueId, handle } = pendingListRestore;
+    pendingListRestore = null;
+    list.scrollTop = top;
+    const row = issueId
+      ? list.querySelector(`[data-id="${Number(issueId)}"]`)
+      : [...list.querySelectorAll("[data-thread]")].find((item) => item.dataset.thread === messageThreadIdFromHandle(handle));
+    row?.focus({ preventScroll: true });
+  }
+
   function render() {
     syncTokenContext();
     const activeElement = document.activeElement;
@@ -1304,11 +1349,14 @@
     const focusedSettingsTab = activeElement?.dataset?.action === "select-project-settings-tab"
       ? activeElement.dataset.tab
       : "";
-    const preservedScrollPositions = [...root.querySelectorAll("[data-preserve-scroll]")].map((element) => ({
-      key: element.dataset.preserveScroll,
-      top: element.scrollTop,
-      left: element.scrollLeft,
-    }));
+    const preservedScrollPositions = [...root.querySelectorAll("[data-preserve-scroll]")]
+      .filter((element) => element.clientHeight)
+      .map((element) => ({
+        key: element.dataset.preserveScroll,
+        top: element.scrollTop,
+        left: element.scrollLeft,
+        atEnd: element.scrollHeight - element.scrollTop - element.clientHeight < 4,
+      }));
     const focusSelection =
       focusKey && typeof activeElement.selectionStart === "number"
         ? { start: activeElement.selectionStart, end: activeElement.selectionEnd }
@@ -1318,17 +1366,21 @@
     syncProjectDrafts(computed.selectedProject);
     const activeIssue = state.view === "issues" && state.isIssueDetailOpen ? computed.selectedIssue : null;
     ensureSelectedIssueComments(activeIssue);
-    const feedbackWidget = document.querySelector("[data-feature-request-widget]");
-    if (feedbackWidget) feedbackWidget.hidden = Boolean(activeIssue || state.view === "messages" || state.isContactOpen);
+    root.toggleAttribute("data-hide-feedback", Boolean(
+      state.view === "messages" || state.view === "projectSettings" || state.view === "newProject" ||
+      (state.view === "issues" && (state.isIssueDetailOpen || state.isNewIssueOpen)) ||
+      state.isContactOpen || state.authMode || state.isDeleteModalOpen || state.isUpgradePlanOpen
+    ));
 
     root.innerHTML = isLandingRoute() ? renderLanding() : renderApplication(computed);
-    for (const position of preservedScrollPositions) {
-      const nextElement = [...root.querySelectorAll("[data-preserve-scroll]")].find(
-        (element) => element.dataset.preserveScroll === position.key,
-      );
-      if (nextElement) {
-        nextElement.scrollTop = position.top;
-        nextElement.scrollLeft = position.left;
+    for (const element of root.querySelectorAll("[data-preserve-scroll]")) {
+      const key = element.dataset.preserveScroll;
+      const position = preservedScrollPositions.find((item) => item.key === key);
+      if (key.startsWith("conversation:") && (!position || position.atEnd)) {
+        element.scrollTop = element.scrollHeight;
+      } else if (position) {
+        element.scrollTop = position.top;
+        element.scrollLeft = position.left;
       }
     }
     if (focusKey && window.CSS?.escape) {
@@ -1346,6 +1398,13 @@
     }
     if (focusedSettingsTab) {
       document.getElementById(`project-settings-tab-${focusedSettingsTab}`)?.focus({ preventScroll: true });
+    }
+    if (activeElement?.dataset?.action === "select-issue" || activeElement?.dataset?.action === "select-message-thread") {
+      const { id, thread } = activeElement.dataset;
+      const row = [...root.querySelectorAll("[data-list] [data-action]")].find((item) =>
+        id ? item.dataset.id === id : item.dataset.thread === thread,
+      );
+      row?.focus({ preventScroll: true });
     }
   }
 
@@ -1368,6 +1427,8 @@
       return;
     }
     state.projectDraftProjectId = nextProjectId;
+    state.isProjectSpecLoading = false;
+    state.isSpecProposalsLoading = false;
     state.deleteSlugConfirm = "";
     state.projectNameDraft = selectedProject?.name || "";
     state.projectTaglineDraft = selectedProject?.tagline || "";
@@ -1608,7 +1669,7 @@
       return renderNotFound();
     }
     return `
-      <div class="h-screen flex flex-col bg-[#f3f4f6] text-[#111827]">
+      <div class="app-viewport flex flex-col bg-[#f3f4f6] text-[#111827]">
         ${renderAppHeader(computed)}
         <div class="flex-1 flex overflow-hidden">
           ${state.ownerHandle || state.view === "messages" || computed.isGlobalSettingsView ? renderSidebar(computed) : ""}
@@ -1738,6 +1799,7 @@
   function renderBoardProjectsSection(computed) {
     return `
       <div class="space-y-2">
+        ${state.projects.length > 1 && state.selectedProjectSlug ? `<a href="${escapeAttr(boardUrl())}" data-action="navigate-project" data-slug="" class="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-[#4b5563] hover:text-[#111827]">${icon("chevron-left", 14)}All Projects</a>` : ""}
         ${renderProjectAccordionSection({
           sectionKey: "owned",
           title: computed.ownedProjectsTitle,
@@ -1932,10 +1994,10 @@
     return `
       <div class="flex-1 flex overflow-hidden">
         ${mobileFocusedPane ? `<section class="mobile-issue-pane flex-1 bg-white flex-col overflow-hidden">${mobileFocusedPane}</section>` : ""}
-        <section class="${issueListDisplayClass} issue-list-shell w-full md:w-[380px] border-r border-[#e5e7eb] bg-white flex-col shrink-0">
+        <section class="${issueListDisplayClass} issue-list-shell w-full lg:w-[380px] border-r border-[#e5e7eb] bg-white flex-col shrink-0">
           <div class="p-4 border-b border-[#e5e7eb] space-y-3">
             <div class="mobile-project-picker md:hidden space-y-3">${renderBoardProjectsSection(computed)}</div>
-            <div class="flex items-center justify-between gap-3"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">Requests</h2><button type="button" data-action="open-new-issue" class="px-3 py-1.5 bg-[#06B6D4] text-white text-[10px] font-bold rounded-sm-ds hover:bg-cyan-600 shadow-sm transition-all uppercase tracking-wide disabled:opacity-45 disabled:cursor-not-allowed"${disabledAttr(!state.selectedProjectSlug)}>New Request</button></div>
+            <div class="flex items-center justify-between gap-3"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">Requests</h2><button type="button" data-action="open-new-issue" class="px-3 py-1.5 bg-[#06B6D4] text-white text-[10px] font-bold rounded-sm-ds hover:bg-cyan-600 shadow-sm transition-all uppercase tracking-wide disabled:opacity-45 disabled:cursor-not-allowed"${disabledAttr(!state.projects.length)}>New Request</button></div>
             <div class="relative">${icon("search", 16, "absolute left-3 top-1/2 -translate-y-1/2 text-[#d1d5db]")}<input data-bind="searchQuery" value="${escapeAttr(state.searchQuery)}" type="text" placeholder="Filter issues..." class="w-full pl-9 pr-3 py-2 bg-[#f3f4f6] border border-[#e5e7eb] text-xs rounded-sm-ds focus:ring-1 focus:ring-[#06B6D4] outline-none"></div>
             <div class="grid grid-cols-3 gap-2">
               <select data-bind="typeFilter" class="text-[11px] font-medium bg-white border border-[#e5e7eb] rounded-sm-ds px-2 py-1 outline-none">${renderOptions(TYPE_OPTIONS, state.typeFilter)}</select>
@@ -1944,11 +2006,11 @@
             </div>
             <div class="flex items-center justify-between"><span class="text-xs ${state.statusError ? "text-[#dc2626]" : "text-[#6b7280]"}">${escapeHtml(state.statusLine)}</span><button type="button" data-action="reset-filters" class="text-[10px] font-mono font-bold text-[#6b7280] hover:text-[#111827] uppercase">Reset</button></div>
           </div>
-          <div class="issue-list-scroll flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
+          <div data-list="requests" data-preserve-scroll="requests:${escapeAttr(state.ownerHandle)}:${escapeAttr(state.selectedProjectSlug)}" class="issue-list-scroll flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
             ${
               !computed.filteredIssues.length
                 ? `<div class="p-4 text-sm text-[#6b7280]">${emptyRequestsText()}</div>`
-                : computed.filteredIssues.map((issue) => renderIssueRow(issue, state.isIssueDetailOpen && computed.selectedIssue?.id === issue.id)).join("")
+                : computed.filteredIssues.map((issue) => renderIssueRow(issue, computed.projectsById.get(issue.project_id), state.isIssueDetailOpen && computed.selectedIssue?.id === issue.id)).join("")
             }
           </div>
         </section>
@@ -1956,24 +2018,37 @@
       </div>`;
   }
 
-  function renderIssueRow(issue, active) {
+  function renderIssueRow(issue, project, active) {
+    if (!project) return "";
+    const href = issueDetailUrl(project.owner_handle, project.slug, issue.id);
+    const source = !state.selectedProjectSlug
+      ? `<span class="truncate text-xs font-medium text-[#4b5563]">${escapeHtml(project.name)}</span>`
+      : "";
     return `
-      <button type="button" data-action="select-issue" data-id="${issue.id}" class="issue-list-item w-full text-left p-4 cursor-pointer transition-colors group ${active ? "bg-cyan-50/50 border-l-4 border-[#06B6D4]" : "hover:bg-[#f9fafb] border-l-4 border-transparent"}">
-        <div class="flex justify-between items-start mb-1"><span class="text-[10px] font-mono font-bold ${active ? "text-[#06B6D4]" : "text-[#d1d5db]"}">#${issue.id}</span><span class="text-[10px] text-[#6b7280]">${formatRelativeDate(issue.created_at)}</span></div>
-        <h3 class="text-sm leading-tight mb-2 ${active ? "font-semibold text-[#111827] group-hover:text-[#06B6D4]" : "font-medium text-[#111827]"}">${escapeHtml(issue.title)}</h3>
+      <a href="${escapeAttr(href)}" data-action="select-issue" data-id="${issue.id}"${active ? ' aria-current="page"' : ""} class="issue-list-item block w-full text-left p-4 transition-colors group focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-600 ${active ? "bg-cyan-50/50 border-l-4 border-[#06B6D4]" : "hover:bg-[#f9fafb] border-l-4 border-transparent"}">
+        <div class="flex items-center gap-2 mb-1"><span class="text-[10px] font-mono font-bold text-[#6b7280]">#${issue.id}</span>${source}<span class="ml-auto shrink-0 text-[10px] text-[#6b7280]">${formatRelativeDate(issue.created_at)}</span></div>
+        <h3 class="text-sm leading-tight mb-2 break-words ${active ? "font-semibold text-[#111827] group-hover:text-[#06B6D4]" : "font-medium text-[#111827]"}">${escapeHtml(issue.title)}</h3>
         <div class="flex items-center gap-2 flex-wrap">
           <span class="px-1.5 py-0.5 bg-white border text-[9px] font-mono font-bold rounded uppercase ${typeTone(issue.issue_type)}">${toReadableType(issue.issue_type)}</span>
           <span class="px-1.5 py-0.5 bg-white border text-[9px] font-mono font-bold rounded uppercase ${priorityTone(issue.priority)}">${toReadablePriority(issue.priority)}</span>
           <span class="px-1.5 py-0.5 bg-white border text-[9px] font-mono font-bold rounded uppercase ${statusTone(issue.status)}">${toReadableStatus(issue.status)}</span>
           <div class="flex-1"></div><div class="flex items-center gap-1 text-[#6b7280]">${icon("thumbs-up", 14)}<span class="text-[10px] font-mono font-bold">${Number(issue.upvotes_count || 0)}</span></div>
         </div>
-      </button>`;
+      </a>`;
   }
 
   function renderNewIssuePane() {
+    const projectPicker = !state.selectedProjectSlug ? `
+      <label class="block space-y-1.5"><span class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Project</span>
+        <select data-bind="newIssueProjectId" required class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm bg-white"${disabledAttr(state.isNewIssueSubmitting)}>
+          <option value="" disabled${selectedAttr("", state.newIssueProjectId)}>Choose a project</option>
+          ${state.projects.map((project) => `<option value="${project.id}"${selectedAttr(String(project.id), state.newIssueProjectId)}>${escapeHtml(project.name)}</option>`).join("")}
+        </select>
+      </label>` : "";
     return `
-      <div class="flex-1 overflow-y-auto px-4 py-5 md:px-8 space-y-4">
-        <h1 class="text-2xl font-bold text-[#111827]">Create New Request</h1><p class="text-sm text-[#6b7280]">Describe your issue in detail below.</p>
+      <div data-preserve-scroll="new-request" class="flex-1 overflow-y-auto px-4 py-5 md:px-8 space-y-4">
+        <h1 class="text-2xl font-bold text-[#111827]">Create New Request</h1>
+        ${projectPicker}
         <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Title</label><input data-bind="newIssueTitle" value="${escapeAttr(state.newIssueTitle)}" type="text" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div>
         <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Description</label><textarea data-bind="newIssueDescription" rows="5" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-y">${escapeHtml(state.newIssueDescription)}</textarea></div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -2019,7 +2094,7 @@
             <div class="space-y-6">${state.comments.length ? state.comments.map((comment) => renderComment(comment, computed)).join("") : `<p class="text-sm text-[#6b7280]">No comments yet.</p>`}</div>
           </div>
         </div>
-        <div class="border-t border-[#e5e7eb] bg-[#f9fafb] p-4 space-y-3">
+        <div class="reply-composer border-t border-[#e5e7eb] bg-[#f9fafb] p-4 space-y-3">
           <textarea data-bind="commentDraft" data-draft="${escapeAttr(draft.key)}" aria-label="Comment on request #${issue.id}" rows="3" class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none" placeholder="${state.isAuthenticated ? "Type your comment..." : "Login to post a comment."}"${disabledAttr(!state.isAuthenticated || draft.sending)}>${escapeHtml(draft.body)}</textarea>
           <div class="flex items-center justify-between">
             ${
@@ -2113,9 +2188,9 @@
       <div class="flex-1 flex overflow-hidden">
         <section class="${showConversation ? "hidden lg:flex" : "flex"} w-full lg:w-[360px] border-r border-[#e5e7eb] bg-white flex-col shrink-0">
           <div class="p-4 border-b border-[#e5e7eb] space-y-2"><div class="flex items-center justify-between"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">Messages</h2>${state.isAuthenticated ? `<button type="button" data-action="refresh-messages" class="text-[10px] font-mono font-bold text-[#6b7280] hover:text-[#111827] uppercase">Refresh</button>` : ""}</div><p class="text-xs text-[#6b7280]">${state.isMessagesLoading ? "Loading conversations..." : computed.messageThreads.length ? "Select a conversation to view messages." : "No conversations found yet."}</p></div>
-          <div class="flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
+          <div data-list="messages" data-preserve-scroll="messages" class="flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
             ${
-              state.isMessagesLoading
+              state.isMessagesLoading && !computed.messageThreads.length
                 ? `<p class="p-4 text-sm text-[#6b7280]">Loading messages...</p>`
                 : computed.messageThreads.length
                   ? computed.messageThreads.map((thread) => renderMessageThreadRow(thread)).join("")
@@ -2141,11 +2216,11 @@
     const selectedHandle = computed.selectedMessageHandle;
     return `
       <div class="border-b border-[#e5e7eb] px-4 py-3">
-        <button type="button" data-action="back-to-messages" class="lg:hidden flex items-center gap-1 mb-2 text-xs font-bold">${icon("chevron-left", 14)}Messages</button>
+        <button type="button" data-action="back-to-messages" class="lg:hidden flex items-center gap-1 py-2 text-xs font-bold">${icon("chevron-left", 14)}Messages</button>
         <div class="flex items-center justify-between gap-2"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">${escapeHtml(thread ? getMessageThreadLabel(thread) : getMessageThreadLabelById(state.selectedMessageThreadId))}</h2>${selectedHandle ? `<span class="text-[10px] font-mono text-[#6b7280]">${thread ? thread.messages.length : 0} message${thread?.messages.length === 1 ? "" : "s"}</span>` : `<span class="text-[10px] font-mono text-[#6b7280]">No conversation selected</span>`}</div>
         ${!state.isAuthenticated ? `<p class="mt-2 text-xs text-[#6b7280]">Sign in to open your message inbox.</p>` : ""}
       </div>
-      <div class="flex-1 overflow-y-auto space-y-3 px-4 py-4">
+      <div data-preserve-scroll="conversation:${escapeAttr(state.selectedMessageThreadId)}" class="flex-1 overflow-y-auto space-y-3 px-4 py-4">
         ${
           thread && thread.messages.length
             ? thread.messages.map((message) => renderMessageBubble(message, thread)).join("")
@@ -2154,7 +2229,7 @@
               : `<div class="text-sm text-[#6b7280]">Select a user from the left to open a conversation.</div>`
         }
       </div>
-      <div class="border-t border-[#e5e7eb] bg-[#f9fafb] p-4 space-y-3">${renderMessageComposer(computed)}</div>`;
+      <div class="reply-composer border-t border-[#e5e7eb] bg-[#f9fafb] p-4 space-y-3">${renderMessageComposer(computed)}</div>`;
   }
 
   function renderMessageBubble(message, thread) {
@@ -2550,7 +2625,12 @@
     const disabled = !computed.isOwnerViewer || (isNewProject ? state.isNewProjectSubmitting : state.isProjectSaving);
     return `
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Project Name</label><input type="text" data-bind="projectNameDraft" value="${escapeAttr(state.projectNameDraft)}" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm ${computed.isOwnerViewer ? "bg-white" : "bg-[#f9fafb]"}"${disabledAttr(disabled)}></div>
+        <div class="space-y-1.5">
+          <label class="block space-y-1.5"><span class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Project Name</span>
+            <input type="text" data-bind="projectNameDraft" value="${escapeAttr(state.projectNameDraft)}" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm ${computed.isOwnerViewer ? "bg-white" : "bg-[#f9fafb]"}"${disabledAttr(disabled)}>
+          </label>
+          ${!isNewProject ? `<a href="${escapeAttr(boardUrl(state.selectedProjectSlug))}" class="block break-all text-xs text-[#4b5563] hover:underline">Board · ${escapeHtml(boardUrl(state.selectedProjectSlug))}</a>` : ""}
+        </div>
         <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Project URL</label><input type="url" data-bind="projectUrlDraft" value="${escapeAttr(state.projectUrlDraft)}" placeholder="https://example.com" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm ${computed.isOwnerViewer ? "bg-white" : "bg-[#f9fafb]"}"${disabledAttr(disabled)}></div>
         <div class="md:col-span-2 space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Tagline</label><input type="text" data-bind="projectTaglineDraft" value="${escapeAttr(state.projectTaglineDraft)}" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm ${computed.isOwnerViewer ? "bg-white" : "bg-[#f9fafb]"}"${disabledAttr(disabled)}></div>
       </div>`;
@@ -2723,7 +2803,7 @@
 
   async function refreshProjectSpec() {
     const project = getComputed().selectedProject;
-    if (!project || !state.ownerHandle || !state.selectedProjectSlug) {
+    if (!project || !state.ownerHandle) {
       state.projectSpec = null;
       state.projectSpecDraft = PROJECT_SPEC_TEMPLATE;
       state.projectSpecAutoDecline = false;
@@ -2734,7 +2814,8 @@
     state.isProjectSpecLoading = true;
     render();
     try {
-      const response = await fetch(`/api/projects/${encodeURIComponent(state.ownerHandle)}/${encodeURIComponent(state.selectedProjectSlug)}/spec`);
+      const response = await fetch(`/api/projects/${encodeURIComponent(state.ownerHandle)}/${encodeURIComponent(project.slug)}/spec`);
+      if (state.projectDraftProjectId !== project.id) return;
       if (response.status === 404) {
         state.projectSpec = null;
         state.projectSpecDraft = PROJECT_SPEC_TEMPLATE;
@@ -2742,6 +2823,7 @@
         return;
       }
       const payload = await jsonOrEmpty(response);
+      if (state.projectDraftProjectId !== project.id) return;
       if (!response.ok) {
         state.projectSpecFeedback = detailFromPayload(payload, "Product scope could not be loaded.");
         state.projectSpecFeedbackTone = "error";
@@ -2751,11 +2833,14 @@
       state.projectSpecDraft = String(payload.content || "");
       state.projectSpecAutoDecline = Boolean(payload.auto_decline_enabled);
     } catch {
+      if (state.projectDraftProjectId !== project.id) return;
       state.projectSpecFeedback = "Product scope could not be loaded.";
       state.projectSpecFeedbackTone = "error";
     } finally {
-      state.isProjectSpecLoading = false;
-      render();
+      if (state.projectDraftProjectId === project.id) {
+        state.isProjectSpecLoading = false;
+        render();
+      }
     }
   }
 
@@ -2784,12 +2869,15 @@
     try {
       const response = await fetch(`/api/projects/${project.id}/spec-change-proposals?status=pending`);
       const payload = await jsonOrEmpty(response);
+      if (state.projectDraftProjectId !== project.id) return;
       state.specProposals = response.ok && Array.isArray(payload) ? payload : [];
     } catch {
-      state.specProposals = [];
+      if (state.projectDraftProjectId === project.id) state.specProposals = [];
     } finally {
-      state.isSpecProposalsLoading = false;
-      render();
+      if (state.projectDraftProjectId === project.id) {
+        state.isSpecProposalsLoading = false;
+        render();
+      }
     }
   }
 
@@ -2820,6 +2908,7 @@
   }
 
   async function refreshIssues() {
+    const request = ++issuesRequest;
     if (!state.ownerHandle) {
       state.issues = [];
       return;
@@ -2841,6 +2930,7 @@
     render();
     const url = `/api/owners/${encodeURIComponent(state.ownerHandle)}/issues${params.toString() ? `?${params.toString()}` : ""}`;
     const response = await fetch(url);
+    if (request !== issuesRequest || state.view !== "issues") return;
     if (response.status === 404) {
       state.issues = [];
       state.isRouteNotFound = true;
@@ -2854,6 +2944,7 @@
       return;
     }
     const data = await response.json();
+    if (request !== issuesRequest || state.view !== "issues") return;
     state.issues = Array.isArray(data) ? data : [];
     const route = parseRoute();
     const routeIssueId =
@@ -2879,6 +2970,7 @@
     }
     setStatus(`${state.issues.length} requests listed.`);
     render();
+    restoreList("requests");
   }
 
   async function refreshComments(issueId) {
@@ -2924,13 +3016,14 @@
       if (request === messagesRequest) {
         state.isMessagesLoading = false;
         render();
+        restoreList("messages");
       }
     }
   }
 
   async function refreshMessageSidebarProjects() {
-    const computed = getComputed();
-    if (!computed.messageSidebarProjectsOwnerHandle) {
+    const owner = getComputed().messageSidebarProjectsOwnerHandle;
+    if (!owner) {
       state.messageSidebarProjects = [];
       state.isMessageSidebarProjectsLoading = false;
       render();
@@ -2939,13 +3032,16 @@
     state.isMessageSidebarProjectsLoading = true;
     render();
     try {
-      const response = await fetch(`/api/owners/${encodeURIComponent(computed.messageSidebarProjectsOwnerHandle)}/projects`);
-      state.messageSidebarProjects = response.ok ? await response.json() : [];
+      const response = await fetch(`/api/owners/${encodeURIComponent(owner)}/projects`);
+      const projects = response.ok ? await response.json() : [];
+      if (owner === getComputed().messageSidebarProjectsOwnerHandle) state.messageSidebarProjects = projects;
     } catch {
-      state.messageSidebarProjects = [];
+      if (owner === getComputed().messageSidebarProjectsOwnerHandle) state.messageSidebarProjects = [];
     } finally {
-      state.isMessageSidebarProjectsLoading = false;
-      render();
+      if (owner === getComputed().messageSidebarProjectsOwnerHandle) {
+        state.isMessageSidebarProjectsLoading = false;
+        render();
+      }
     }
   }
 
@@ -3187,18 +3283,24 @@
 
   function openIssueDetailAndHistory(issueId) {
     const normalizedIssueId = Number(issueId);
-    if (!state.selectedProjectSlug || !Number.isInteger(normalizedIssueId) || normalizedIssueId <= 0) {
-      return;
-    }
+    const issue = state.issues.find((item) => item.id === normalizedIssueId);
+    const project = state.projects.find((item) => item.id === issue?.project_id);
+    if (!project || project.owner_handle !== state.ownerHandle ||
+        (state.selectedProjectSlug && project.slug !== state.selectedProjectSlug)) return;
     const currentRoute = parseRoute();
-    const nextUrl = issueDetailUrl(state.ownerHandle, state.selectedProjectSlug, normalizedIssueId);
+    const nextUrl = issueDetailUrl(project.owner_handle, project.slug, normalizedIssueId);
     const openedFromBoard = Boolean(window.history.state?.fromBoard || (currentRoute.kind === "board" && !currentRoute.issueId));
+    if (!currentRoute.issueId) {
+      const { typeFilter, statusFilter, priorityFilter, searchQuery } = state;
+      rememberList("requests", { typeFilter, statusFilter, priorityFilter, searchQuery, issueId: issue.id });
+    }
+    pendingListRestore = null;
     state.selectedIssueId = normalizedIssueId;
     state.isIssueDetailOpen = true;
     state.isNewIssueOpen = false;
     if (window.location.pathname !== nextUrl) {
       const method = currentRoute.kind === "board" && currentRoute.issueId ? "replaceState" : "pushState";
-      window.history[method]({ slug: state.selectedProjectSlug, issueId: normalizedIssueId, fromBoard: openedFromBoard }, "", nextUrl);
+      window.history[method]({ slug: project.slug, issueId: normalizedIssueId, fromBoard: openedFromBoard }, "", nextUrl);
     }
     render();
   }
@@ -3222,6 +3324,7 @@
 
   function setProjectSlugAndHistory(slug) {
     state.view = "issues";
+    if (slug !== state.selectedProjectSlug) state.issues = [];
     state.selectedProjectSlug = slug;
     state.selectedIssueId = null;
     state.isIssueDetailOpen = false;
@@ -3297,11 +3400,14 @@
 
   function setMessagesThreadAndHistory(threadId, replaceHistory = false) {
     const targetHandle = getHandleFromThreadId(threadId);
+    const fromMessages = Boolean(threadId && state.view === "messages" && !parseRoute().selectedMessageHandle);
+    if (fromMessages) rememberList("messages", { handle: targetHandle });
+    pendingListRestore = threadId ? null : window.history.state?.list;
     state.view = "messages";
     state.selectedMessageThreadId = threadId;
     const nextUrl = messagesUrl(targetHandle);
     if (window.location.pathname !== nextUrl) {
-      window.history[replaceHistory ? "replaceState" : "pushState"]({ view: "messages", selectedMessageHandle: targetHandle }, "", nextUrl);
+      window.history[replaceHistory ? "replaceState" : "pushState"]({ view: "messages", selectedMessageHandle: targetHandle, fromMessages }, "", nextUrl);
     }
     render();
     if (state.isAuthenticated) {
@@ -3548,12 +3654,18 @@
   }
 
   async function handleSubmitNewIssue() {
+    if (state.isNewIssueSubmitting || !state.isNewIssueOpen) return;
     if (!state.isAuthenticated) {
       state.newIssueFeedback = "Please log in to create a request.";
       render();
       return;
     }
-    if (!state.selectedProjectSlug) {
+    const project = state.projects.find((item) => state.selectedProjectSlug
+      ? item.slug === state.selectedProjectSlug
+      : String(item.id) === state.newIssueProjectId);
+    if (!project) {
+      state.newIssueFeedback = "Choose a project.";
+      render();
       return;
     }
     const title = state.newIssueTitle.trim();
@@ -3566,9 +3678,9 @@
     state.newIssueFeedback = "Creating...";
     render();
     try {
-      const response = await fetch(`/api/projects/${encodeURIComponent(state.ownerHandle)}/${encodeURIComponent(state.selectedProjectSlug)}/issues`, {
+      const response = await fetch(`/api/projects/${encodeURIComponent(project.owner_handle)}/${encodeURIComponent(project.slug)}/issues`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
+        headers: privateWriteHeaders(),
         body: JSON.stringify({
           issue_type: state.newIssueType,
           title,
@@ -3577,6 +3689,7 @@
         }),
       });
       const data = await jsonOrEmpty(response);
+      if (!state.isNewIssueOpen || state.view !== "issues" || project.owner_handle !== state.ownerHandle) return;
       if (!response.ok) {
         state.newIssueFeedback = detailFromPayload(data, "Request creation failed.");
         return;
@@ -3593,6 +3706,9 @@
       state.searchQuery = "";
       await Promise.all([refreshIssues(), refreshProjects()]);
       setStatus("Request created.");
+      if (state.view !== "issues" || state.isIssueDetailOpen || state.isNewIssueOpen) return;
+      const list = root.querySelector('[data-list="requests"]');
+      if (list) list.scrollTop = 0;
       openIssueDetailAndHistory(data.id);
     } finally {
       state.isNewIssueSubmitting = false;
@@ -4341,13 +4457,12 @@
         closeIssueDetailAndHistory({ useBrowserBack: true });
         break;
       case "open-new-issue":
-        if (!state.selectedProjectSlug) {
-          setStatus("Select a project first.", true);
-        } else if (!state.isAuthenticated) {
+        if (!state.isAuthenticated) {
           openAuth("signIn");
           return;
         } else {
           closeIssueDetailAndHistory();
+          state.newIssueProjectId = state.projects.length === 1 ? String(state.projects[0].id) : "";
           state.newIssueFeedback = "";
           state.isNewIssueOpen = true;
         }
@@ -4444,7 +4559,8 @@
         handleSubmitContact(element.dataset.draft);
         break;
       case "back-to-messages":
-        setMessagesThreadAndHistory("", true);
+        if (window.history.state?.fromMessages) window.history.back();
+        else setMessagesThreadAndHistory("", true);
         break;
       case "select-message-thread":
         setMessagesThreadAndHistory(element.dataset.thread || "");

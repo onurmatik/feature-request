@@ -9,13 +9,31 @@ const source = readFileSync(join(__dirname, "../projects/static/projects/app.js"
 const response = (data, ok = true) => ({ ok, json: async () => data });
 
 function app(path, fetch) {
-  const root = { addEventListener() {}, querySelectorAll: () => [], innerHTML: "" };
+  const root = {
+    addEventListener() {}, querySelectorAll: () => [], querySelector: () => null, innerHTML: "",
+    toggleAttribute(name, value) { this[name] = value; },
+  };
   const window = {
     __FR_BOOTSTRAP__: { isAuthenticated: true, currentUserHandle: "viewer", user_id: 42 },
     addEventListener() {},
     location: new URL(path, "https://example.test"),
     matchMedia: () => ({ matches: false }),
     confirm: () => false,
+  };
+  const entries = [];
+  window.history = {
+    state: null,
+    replaceState(state, title, url) {
+      this.state = state;
+      if (url) window.location = new URL(url, window.location);
+    },
+    pushState(state, title, url) {
+      entries.push([this.state, window.location]);
+      this.replaceState(state, title, url);
+    },
+    back() {
+      [this.state, window.location] = entries.pop();
+    },
   };
   const document = {
     cookie: "",
@@ -32,6 +50,8 @@ function app(path, fetch) {
       state, render, getComputed, handleInput, draftFor, handlePostComment,
       handleSendDirectMessage, refreshComments, refreshApiTokens, changeToken,
       handleCopyAgentPromptFromSettings, handleCopyProjectAgentPrompt, removeLegacyAgentSecrets,
+      applyRouteToState, handleAction, refreshIssues, absoluteIssueDetailUrl, handleSubmitNewIssue,
+      refreshMessages, buildIssueAgentPromptText,
     };`), { window, document, navigator, fetch, URL, URLSearchParams });
   return { ...api, root, window, copied };
 }
@@ -39,6 +59,99 @@ function app(path, fetch) {
 function type(app, draft, value) {
   app.handleInput({ target: { dataset: { draft: draft.key }, value } });
 }
+
+const projects = [
+  { id: 1, name: "Tempo", slug: "tempo", owner_handle: "mira" },
+  { id: 2, name: "Orbit & co", slug: "orbit", owner_handle: "mira" },
+];
+const issues = [
+  { id: 14, title: "Export 14", project_id: 1, status: "open" },
+  { id: 15, title: "Export 15", project_id: 2, status: "open" },
+];
+
+test("All Projects links use each request's project and Back restores the latest row and filters", async () => {
+  const ui = app("/mira/", async url => response(url.startsWith("/api/owners/mira/issues") ? issues : []));
+  let focused;
+  const list = {
+    scrollTop: 520, clientHeight: 300,
+    querySelector: selector => ({ focus() { focused = selector; } }),
+  };
+  ui.root.querySelector = () => list;
+  Object.assign(ui.state, { projects, issues, typeFilter: "feature", searchQuery: "Export" });
+  ui.render();
+  assert.match(ui.root.innerHTML, /href="\/mira\/tempo\/issues\/14\/"/);
+  assert.match(ui.root.innerHTML, /href="\/mira\/orbit\/issues\/15\/"/);
+  assert.match(ui.root.innerHTML, /Orbit &amp; co/);
+  ui.handleAction("select-issue", { dataset: { id: "14" } });
+  assert.equal(ui.window.location.pathname, "/mira/tempo/issues/14/");
+  assert.equal(ui.root["data-hide-feedback"], true);
+  list.scrollTop = 680;
+  ui.handleAction("select-issue", { dataset: { id: "15" } });
+  assert.equal(ui.getComputed().selectedProject.id, 2);
+  assert.equal(ui.window.location.pathname, "/mira/orbit/issues/15/");
+  assert.equal(ui.absoluteIssueDetailUrl(15), ui.window.location.href);
+  assert.ok(ui.buildIssueAgentPromptText(issues[1], projects[1]).includes(ui.window.location.href));
+  ui.window.history.back();
+  Object.assign(ui.state, { searchQuery: "", typeFilter: "" });
+  ui.applyRouteToState();
+  list.scrollTop = 0;
+  await ui.refreshIssues();
+  assert.equal(ui.window.location.pathname, "/mira/");
+  assert.equal(ui.state.searchQuery, "Export");
+  assert.equal(ui.state.typeFilter, "feature");
+  assert.equal(list.scrollTop, 680);
+  assert.equal(focused, '[data-id="15"]');
+  assert.equal(ui.root["data-hide-feedback"], false);
+});
+
+test("All Projects requires an explicit destination before posting a request", async () => {
+  const posts = [];
+  const ui = app("/mira/", async (url, options) => {
+    if (options?.method === "POST") {
+      posts.push(url);
+      return response(issues[1]);
+    }
+    if (url === "/api/owners/mira/projects") return response(projects);
+    if (url.startsWith("/api/owners/mira/issues")) return response(issues);
+    return response([]);
+  });
+  ui.state.projects = projects;
+  ui.handleAction("open-new-issue");
+  ui.state.newIssueTitle = "Export 15";
+  await ui.handleSubmitNewIssue();
+  assert.deepEqual(posts, []);
+  assert.match(ui.root.innerHTML, /Choose a project/);
+  ui.state.newIssueProjectId = "2";
+  await ui.handleSubmitNewIssue();
+  assert.deepEqual(posts, ["/api/projects/mira/orbit/issues"]);
+  assert.equal(ui.window.location.pathname, "/mira/orbit/issues/15/");
+});
+
+test("mobile conversation Back restores the inbox and keeps the widget out of the reply area", async () => {
+  const ui = app("/messages/", async () => response([]));
+  ui.window.matchMedia = () => ({ matches: true });
+  const list = { scrollTop: 430, querySelectorAll: () => [] };
+  ui.root.querySelector = () => list;
+  ui.handleAction("select-message-thread", { dataset: { thread: "handle:ada" } });
+  assert.equal(ui.window.location.pathname, "/messages/ada/");
+  assert.equal(ui.root["data-hide-feedback"], true);
+  list.scrollTop = 0;
+  ui.handleAction("back-to-messages");
+  ui.applyRouteToState();
+  await ui.refreshMessages();
+  assert.equal(ui.window.location.pathname, "/messages/");
+  assert.equal(ui.state.selectedMessageThreadId, "");
+  assert.equal(list.scrollTop, 430);
+});
+
+test("the last message and inbox preview agree for messages received in the same millisecond", () => {
+  const ui = app("/messages/ada/");
+  const shared = { sender_handle: "ada", recipient_handle: "viewer", created_at: "2026-12-12T07:00:00.123Z" };
+  ui.state.messages = [{ ...shared, id: 2, body: "Latest" }, { ...shared, id: 1, body: "Earlier" }];
+  const thread = ui.getComputed().selectedMessageThread;
+  assert.equal(thread.messages.at(-1).body, "Latest");
+  assert.equal(thread.latestMessageText, "Latest");
+});
 
 test("a pending message stays with its recipient and cannot clear another draft", async () => {
   const sent = [];

@@ -45,9 +45,37 @@
   border-radius: 2px;
 }
 
+.app-viewport {
+  height: 100vh;
+  height: 100dvh;
+}
+
 .mobile-issue-pane {
   display: flex;
   min-height: 0;
+}
+
+/* The loader may append its host after the first route has rendered. */
+#app[data-hide-feedback] ~ [data-feature-request-widget] {
+  display: none;
+}
+
+.reply-composer {
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
+
+.reply-composer textarea {
+  display: block;
+}
+
+.reply-composer button {
+  flex-shrink: 0;
+}
+
+[data-list="messages"] button,
+[data-preserve-scroll^="conversation:"] {
+  overflow-wrap: anywhere;
 }
 
 .issue-list-shell,
@@ -59,6 +87,29 @@
   max-height: min(34dvh, 260px);
   overflow-y: auto;
   padding-right: 2px;
+}
+
+@media (max-width: 1023px) {
+  #app:has(.issue-list-shell) ~ [data-feature-request-widget] {
+    display: none;
+  }
+
+  .reply-composer {
+    padding: 12px 16px max(12px, env(safe-area-inset-bottom));
+  }
+
+  .reply-composer textarea {
+    font-size: 16px;
+    height: 4.5rem;
+  }
+
+  .reply-composer textarea:placeholder-shown:not(:focus) {
+    height: 2.875rem;
+  }
+
+  .reply-composer button {
+    min-height: 36px;
+  }
 }
 
 @media (min-width: 1024px) {

@@ -66,7 +66,9 @@ class Project(models.Model):
         return candidate
 
     def save(self, *args, **kwargs):
-        self.slug = self._build_slug()
+        # Shared board links and installed widgets use the original address.
+        if self._state.adding:
+            self.slug = self._build_slug()
         super().save(*args, **kwargs)
 
 

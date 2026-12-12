@@ -81,6 +81,38 @@ class ProjectArchiveTest(TestCase):
             self.agent(name, arguments, **kwargs)
         self.assertEqual(raised.exception.code, code)
 
+    def test_rename_keeps_original_board_issue_and_widget_addresses(self):
+        slug = self.project.slug
+        widget = f"/embed/{self.owner.handle}/{slug}/"
+        issues = f"{self.board}/issues"
+        response = self.request("patch", self.project_url, {"name": "Roadmap Notes"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["slug"], slug)
+        updated = self.agent("update_project", {
+            "project_id": self.project.pk, "name": "Published plans",
+            "expected_revision": 2, "idempotency_key": "rename-board-retain-url",
+        })
+        self.assertEqual(updated["slug"], slug)
+        self.project.refresh_from_db()
+        self.project.name = "Public plans"
+        self.project.save()
+        self.assertEqual(self.project.slug, slug)
+        self.assertContains(self.client.get(widget), "Public plans")
+        self.assertEqual(self.client.get(issues).json()[0]["id"], self.issue.pk)
+        self.assertEqual(self.transition("archive", 3).status_code, 200)
+        self.assertEqual(self.client.get(widget).status_code, 404)
+        self.assertEqual(self.client.get(issues).status_code, 404)
+        replacement = self.request("post", "/api/projects", {"name": "Roadmap"}).json()
+        self.assertEqual(replacement["slug"], "roadmap-2")
+        self.assertEqual(self.client.get(widget).status_code, 404)
+        archived = self.request(
+            "post", f"/api/projects/{replacement['id']}/archive", {"expected_revision": 1},
+        )
+        self.assertEqual(archived.status_code, 200)
+        self.assertEqual(self.transition("restore", 4).status_code, 200)
+        self.assertContains(self.client.get(widget), "Public plans")
+        self.assertEqual(self.client.get(issues).json()[0]["id"], self.issue.pk)
+
     def test_archive_restore_preserves_data_url_and_revisions(self):
         original_slug = self.project.slug
         receipt = self.archive()
