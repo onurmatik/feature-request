@@ -113,7 +113,7 @@
     { value: "general", label: "General" },
     { value: "spec", label: "Product scope" },
     { value: "agent-prompt", label: "Agent prompt" },
-    { value: "widget", label: "Widget theme" },
+    { value: "widget", label: "Embed widget" },
   ];
 
   const ADMIN_PATH = (() => {
@@ -138,6 +138,12 @@
 
   const state = {
     projects: [],
+    projectsStatus: "idle",
+    requestsStatus: "idle",
+    hasRequests: false,
+    boardCopyStatus: "",
+    fieldError: "",
+    vote: null,
     archivedProjects: [],
     isArchivedProjectsLoading: false,
     archivedProjectsFeedback: "",
@@ -236,7 +242,6 @@
     isProjectSaving: false,
     isNewProjectSubmitting: false,
     newProjectFeedback: "",
-    newProjectFeedbackTone: "",
     isProjectDeleting: false,
     isUpgradePlanOpen: false,
     isUpgradePlanSubmitting: false,
@@ -252,6 +257,9 @@
     signUpEmail: "",
     signUpHandle: "",
     authMode: null,
+    linkSentTo: "",
+    linkExpiresAt: 0,
+    planAfterAuth: "",
     authFeedback: "",
     isAuthSubmitting: false,
     isProfileMenuOpen: false,
@@ -267,6 +275,7 @@
   let issuesRequest = 0;
   let pendingListRestore = null;
   let commentsRequest = 0;
+  let voteRequest = 0;
   let assessmentRequest = 0;
   let messagesRequest = 0;
   let tokenRequest = 0;
@@ -488,7 +497,10 @@
   function applyRouteToState() {
     const route = parseRoute();
     issuesRequest++;
+    setStatus("");
     pendingListRestore = window.history?.state?.list || null;
+    state.boardCopyStatus = "";
+    state.fieldError = "";
     // Desktop can replace the detail several times without leaving the same list.
     if (pendingListRestore?.kind === "requests" && state.view === "issues" && state.isIssueDetailOpen &&
         state.ownerHandle === route.ownerHandle && state.selectedProjectSlug === route.projectSlug) {
@@ -501,7 +513,9 @@
     state.isRouteNotFound = route.kind === "notFound";
     if (route.kind === "board") {
       const nextOwnerHandle = normalizeHandle(route.ownerHandle);
-      if (state.ownerHandle && state.ownerHandle !== nextOwnerHandle) {
+      if (state.ownerHandle !== nextOwnerHandle) {
+        state.projectsStatus = "idle";
+        state.requestsStatus = "idle";
         state.projects = [];
         state.interactedProjects = [];
         state.issues = [];
@@ -554,16 +568,18 @@
     await fetch("/auth/me");
   }
 
-  function authSignInEndpoint({ useCurrentPathAsNext = false } = {}) {
-    const next = new URLSearchParams(window.location.search).get("next");
-    if (next) {
-      return `/auth/sign-in?next=${encodeURIComponent(next)}`;
+  function authEndpoint(action) {
+    const route = parseRoute();
+    let next = "";
+    if (state.planAfterAuth === "pro_30") {
+      next = "/?plan=pro_30";
+    } else if (route.kind === "board" || route.kind === "messages") {
+      next = window.location.pathname + window.location.search + window.location.hash;
+    } else {
+      const requested = new URLSearchParams(window.location.search).get("next");
+      if (requested?.startsWith("/") && !requested.startsWith("//") && !requested.includes("\\")) next = requested;
     }
-    if (!useCurrentPathAsNext) {
-      return "/auth/sign-in";
-    }
-    const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    return `/auth/sign-in?next=${encodeURIComponent(currentPath)}`;
+    return `/auth/${action}${next ? `?next=${encodeURIComponent(next)}` : ""}`;
   }
 
   function detailFromPayload(payload, fallback) {
@@ -989,13 +1005,21 @@
       ? projectsById.get(selectedIssue?.project_id) || null
       : state.projects.find((project) => project.slug === state.selectedProjectSlug) || null;
     const query = state.searchQuery.trim().toLowerCase();
+    // A local edit can remove a row from the active filter while its detail stays open.
+    const matchingIssues = state.issues.filter((issue) =>
+      (!state.typeFilter || issue.issue_type === state.typeFilter) &&
+      (!state.priorityFilter || String(issue.priority) === state.priorityFilter) &&
+      (!state.statusFilter || (state.statusFilter === "active"
+        ? !["done", "closed", "declined"].includes(issue.status)
+        : issue.status === state.statusFilter)),
+    );
     const filteredIssues = query
-      ? state.issues.filter((issue) => {
+      ? matchingIssues.filter((issue) => {
           const title = String(issue.title || "").toLowerCase();
           const description = String(issue.description || "").toLowerCase();
           return title.includes(query) || description.includes(query);
         })
-      : state.issues;
+      : matchingIssues;
     const isOwnerViewer =
       state.isAuthenticated &&
       normalizeHandle(state.currentUserHandle) === normalizeHandle(state.ownerHandle);
@@ -1049,8 +1073,10 @@
 
     return {
       projectsById,
+      needsFirstBoard: state.view === "issues" && !state.projects.length && state.projectsStatus === "ready" && isOwnerViewer,
       selectedProject,
       filteredIssues,
+      totalMatches: matchingIssues.length,
       selectedIssue,
       isOwnerViewer,
       workspaceOwnerHandle,
@@ -1175,19 +1201,25 @@
   function userAvatar(imageUrl, label, sizeClass = "w-8 h-8", fallbackClassName = "bg-cyan-50 border border-cyan-100 text-[#06B6D4]", fallbackTextClassName = "text-[10px] font-bold") {
     const safeLabel = String(label || "").trim();
     const safeImageUrl = String(imageUrl || "").trim();
-    if (!safeImageUrl) {
-      const fallback = (safeLabel.slice(0, 2).toUpperCase() || "??");
-      return `<div class="${sizeClass} rounded-full flex items-center justify-center shrink-0 ${fallbackClassName} ${fallbackTextClassName}">${escapeHtml(fallback)}</div>`;
-    }
-    return `<img src="${escapeAttr(safeImageUrl)}" alt="${escapeAttr(safeLabel || "user")} avatar" class="${sizeClass} rounded-full object-cover shrink-0 border border-cyan-100" referrerpolicy="no-referrer">`;
+    const initials = safeLabel.slice(0, 2).toUpperCase() || "??";
+    const fallback = `<span aria-hidden="true" class="${safeImageUrl ? "hidden " : ""}${sizeClass} rounded-full inline-flex items-center justify-center shrink-0 ${fallbackClassName} ${fallbackTextClassName}">${escapeHtml(initials)}</span>`;
+    if (!safeImageUrl) return fallback;
+    return `<img data-image-fallback src="${escapeAttr(safeImageUrl)}" alt="" class="${sizeClass} rounded-full object-cover shrink-0 border border-cyan-100" referrerpolicy="no-referrer">${fallback}`;
   }
+
+  root.addEventListener("error", (event) => {
+    const image = event.target;
+    if (!image.matches?.("img[data-image-fallback]")) return;
+    image.classList.add("hidden");
+    image.nextElementSibling?.classList.remove("hidden");
+  }, true);
 
   function projectIcon(project) {
     const faviconUrl = String(project?.favicon_url || "").trim();
     if (!faviconUrl) {
       return icon("folder", 18);
     }
-    return `<span class="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center text-[#6b7280]"><img src="${escapeAttr(faviconUrl)}" alt="${escapeAttr(project.name || "Project")} icon" class="h-[18px] w-[18px] rounded-sm-ds object-contain bg-white border border-[#e5e7eb] shrink-0" referrerpolicy="no-referrer" onerror="this.classList.add('hidden'); this.nextElementSibling.classList.remove('hidden');"><span class="hidden">${icon("folder", 18)}</span></span>`;
+    return `<span class="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center text-[#6b7280]"><img src="${escapeAttr(faviconUrl)}" data-image-fallback alt="" class="h-[18px] w-[18px] rounded-sm-ds object-contain bg-white border border-[#e5e7eb] shrink-0" referrerpolicy="no-referrer"><span class="hidden">${icon("folder", 18)}</span></span>`;
   }
 
   function projectBoardUrl(ownerHandle, slug = "") {
@@ -1342,9 +1374,23 @@
     row?.focus({ preventScroll: true });
   }
 
+  let dialogOpener = null;
+
+  function restoreActionFocus(source, container = root) {
+    if (!source?.dataset?.action) return;
+    const { action, mode, plan, id, slug, section, tab } = source.dataset;
+    const match = [...container.querySelectorAll(`[data-action="${action}"]`)].find((item) =>
+      item.dataset.mode === mode && item.dataset.plan === plan && item.dataset.id === id &&
+      item.dataset.slug === slug && item.dataset.section === section && item.dataset.tab === tab && item.getClientRects().length,
+    );
+    match?.focus({ preventScroll: true });
+  }
+
   function render() {
     syncTokenContext();
     const activeElement = document.activeElement;
+    const previousDialog = root.querySelectorAll("dialog[open]")[0];
+    const expanded = new Set([...root.querySelectorAll("details[open][data-panel]")].map((item) => item.dataset.panel));
     const focusKey = activeElement?.dataset?.bind || "";
     const focusedSettingsTab = activeElement?.dataset?.action === "select-project-settings-tab"
       ? activeElement.dataset.tab
@@ -1369,10 +1415,28 @@
     root.toggleAttribute("data-hide-feedback", Boolean(
       state.view === "messages" || state.view === "projectSettings" || state.view === "newProject" ||
       (state.view === "issues" && (state.isIssueDetailOpen || state.isNewIssueOpen)) ||
-      state.isContactOpen || state.authMode || state.isDeleteModalOpen || state.isUpgradePlanOpen
+      state.isContactOpen || state.authMode || state.isPricingOpen || state.isDeleteModalOpen || state.isUpgradePlanOpen
     ));
 
     root.innerHTML = isLandingRoute() ? renderLanding() : renderApplication(computed);
+    for (const panel of root.querySelectorAll("details[data-panel]")) {
+      panel.open = expanded.has(panel.dataset.panel);
+      if (panel.open && activeElement?.parentElement?.dataset?.panel === panel.dataset.panel && activeElement.tagName === "SUMMARY") {
+        panel.querySelector("summary")?.focus({ preventScroll: true });
+      }
+    }
+    const dialog = root.querySelectorAll("dialog[data-modal]")[0];
+    if (dialog) {
+      if (!previousDialog) dialogOpener = activeElement;
+      dialog.showModal();
+      if (previousDialog?.dataset.modal === dialog.dataset.modal) {
+        dialog.scrollTop = previousDialog.scrollTop;
+        restoreActionFocus(activeElement, dialog);
+      }
+    } else if (previousDialog) {
+      restoreActionFocus(dialogOpener);
+      dialogOpener = null;
+    }
     for (const element of root.querySelectorAll("[data-preserve-scroll]")) {
       const key = element.dataset.preserveScroll;
       const position = preservedScrollPositions.find((item) => item.key === key);
@@ -1383,7 +1447,7 @@
         element.scrollLeft = position.left;
       }
     }
-    if (focusKey && window.CSS?.escape) {
+    if (focusKey && Boolean(dialog) === Boolean(previousDialog) && window.CSS?.escape) {
       const nextElement = getVisibleBoundElement(focusKey);
       if (nextElement) {
         nextElement.focus({ preventScroll: true });
@@ -1396,15 +1460,22 @@
         }
       }
     }
-    if (focusedSettingsTab) {
+    if (!dialog && activeElement?.dataset?.patchIssue) {
+      const field = activeElement.dataset.field;
+      root.querySelector(`[data-patch-issue][data-field="${field}"]`)?.focus({ preventScroll: true });
+    }
+    if (focusedSettingsTab && !dialog) {
       document.getElementById(`project-settings-tab-${focusedSettingsTab}`)?.focus({ preventScroll: true });
     }
+    if (dialog || previousDialog) return;
     if (activeElement?.dataset?.action === "select-issue" || activeElement?.dataset?.action === "select-message-thread") {
       const { id, thread } = activeElement.dataset;
       const row = [...root.querySelectorAll("[data-list] [data-action]")].find((item) =>
         id ? item.dataset.id === id : item.dataset.thread === thread,
       );
       row?.focus({ preventScroll: true });
+    } else if (!focusedSettingsTab) {
+      restoreActionFocus(activeElement);
     }
   }
 
@@ -1456,6 +1527,9 @@
       return;
     }
     state.loadedCommentsIssueId = nextId;
+    voteRequest++;
+    state.vote = null;
+    setStatus("");
     commentsRequest++;
     state.comments = [];
     state.isIssueEditOpen = false;
@@ -1471,6 +1545,7 @@
     state.commentEditFeedback = "";
     if (nextId) {
       refreshComments(nextId);
+      if (state.isAuthenticated) loadVote(nextId);
       refreshScopeAssessment(nextId);
       if (getComputed().isOwnerViewer) {
         if (!state.projectSpec && getComputed().selectedProject?.has_spec) {
@@ -1485,22 +1560,21 @@
     const brandHref = currentUserWorkspaceUrl();
     return `
       <div class="min-h-screen bg-[#f3f4f6] text-[#111827]">
-        <header class="sticky top-0 z-50 border-b border-[#e5e7eb] bg-white h-[56px] flex items-center px-4 md:px-8">
+        <header class="sticky top-0 z-50 border-b border-[#e5e7eb] bg-white h-[56px] flex items-center px-3 md:px-8">
           <div class="mx-auto flex h-full w-full max-w-7xl items-center justify-between">
             <a href="${escapeAttr(brandHref)}" class="flex items-center gap-2">
               <div class="h-8 w-8 rounded-sm-ds bg-[#06B6D4] flex items-center justify-center text-white shadow-sm">${icon("list-todo", 18)}</div>
-              <span class="text-lg font-bold tracking-tight">FeatureRequest</span>
+              <span class="text-sm sm:text-lg font-bold tracking-tight">FeatureRequest</span>
             </a>
-            <nav class="hidden items-center gap-8 md:flex">
-              <a href="#features" class="text-sm font-medium text-[#6b7280] hover:text-[#111827] transition-colors">Features</a>
+            <nav class="ml-auto mr-2 flex items-center gap-6 md:mx-0">
+              <a href="#features" class="hidden md:inline text-sm font-medium text-[#6b7280] hover:text-[#111827] transition-colors">Features</a>
               <button type="button" data-action="open-pricing" class="text-sm font-medium text-[#6b7280] hover:text-[#111827] transition-colors">Pricing</button>
             </nav>
             <div class="flex items-center gap-4">
               ${
                 state.isAuthenticated
-                  ? `<a href="/${escapeAttr(state.currentUserHandle)}/" class="px-4 py-2 bg-[#111827] text-xs font-bold uppercase tracking-wide text-white rounded-sm-ds shadow-sm hover:bg-black transition-all">Open My Workspace</a>`
-                  : `<button type="button" data-action="open-auth" data-mode="signIn" class="text-sm font-bold text-[#6b7280] transition-colors hover:text-[#111827] px-2">Sign in</button>
-                     <button type="button" data-action="open-auth" data-mode="signUp" class="px-4 py-2 bg-[#111827] text-xs font-bold uppercase tracking-wide text-white rounded-sm-ds shadow-sm hover:bg-black transition-all">Get Started</button>`
+                  ? `<a href="/${escapeAttr(state.currentUserHandle)}/" class="text-sm font-bold min-h-11 inline-flex items-center text-cyan-800 hover:underline">Workspace</a>`
+                  : `<button type="button" data-action="open-auth" data-mode="signIn" class="min-h-11 whitespace-nowrap text-sm font-bold text-[#111827]">Sign in</button>`
               }
             </div>
           </div>
@@ -1516,11 +1590,8 @@
               </a>
               <p class="text-lg md:text-xl text-[#6b7280] max-w-2xl mx-auto leading-relaxed">The simplest way to manage feature requests, bug reports, and product feedback. Public boards, upvoting, and focused discussions for all your projects in one place.</p>
               <div class="flex flex-col sm:flex-row items-center justify-center gap-4">
-                <button type="button" data-action="landing-create-board" class="w-full sm:w-auto px-8 py-3 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all uppercase tracking-wide">Create your Board</button>
-                <a href="https://github.com/onurmatik/feature-request" target="_blank" rel="noopener noreferrer" class="w-full sm:w-auto px-8 py-3 bg-white border border-[#e5e7eb] text-[#111827] text-sm font-bold rounded-sm-ds hover:bg-[#f3f4f6] transition-all uppercase tracking-wide inline-flex items-center justify-center gap-2">
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-4 w-4" aria-hidden="true"><path d="M12 2C6.477 2 2 6.485 2 12.013c0 4.425 2.866 8.184 6.839 9.504.5.092.682-.217.682-.482 0-.237-.008-.865-.013-1.697-2.782.603-3.369-1.34-3.369-1.34-.454-1.157-1.11-1.465-1.11-1.465-.908-.62.069-.608.069-.608 1.003.07 1.531 1.033 1.531 1.033.892 1.53 2.341 1.088 2.91.832.092-.646.35-1.09.636-1.34-2.22-.252-4.555-1.112-4.555-4.945 0-1.093.39-1.987 1.03-2.686-.103-.252-.447-1.27.098-2.647 0 0 .84-.27 2.75 1.027a9.564 9.564 0 0 1 2.5-.337 9.55 9.55 0 0 1 2.5.337c1.909-1.297 2.748-1.027 2.748-1.027.547 1.377.202 2.395.1 2.647.64.7 1.029 1.593 1.029 2.686 0 3.842-2.339 4.69-4.566 4.936.359.31.678.923.678 1.862 0 1.344-.013 2.428-.013 2.76 0 .267.18.578.688.48A10.022 10.022 0 0 0 22 12.013C22 6.485 17.523 2 12 2Z"/></svg>
-                  View on Github
-                </a>
+                <button type="button" data-action="landing-create-board" class="w-full sm:w-auto px-8 py-3 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all uppercase tracking-wide">${state.isAuthenticated ? "Open workspace" : "Create your board"}</button>
+                <a href="/onurmatik/feature-request/" class="inline-flex min-h-11 items-center gap-2 text-sm font-semibold text-[#111827] hover:underline">View live board ${icon("arrow-right", 16)}</a>
               </div>
             </div>
           </section>
@@ -1538,7 +1609,7 @@
               <p class="text-[#9ca3af] max-w-md mx-auto">Bring your feedback loop to one place and let your community shape your roadmap.</p>
               <div class="flex flex-col sm:flex-row items-center justify-center gap-4 pt-4">
                 <button type="button" data-action="landing-first-board" class="w-full sm:w-auto px-8 py-3 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all uppercase tracking-wide">Create your first board</button>
-                <span class="text-[#6b7280] font-mono text-[10px] uppercase tracking-widest">It's free</span>
+                <span class="text-gray-200 text-xs font-medium">It's free</span>
               </div>
             </div>
           </section>
@@ -1551,11 +1622,12 @@
               <span class="text-[10px] font-mono text-[#9ca3af] ml-2">© 2026</span>
             </div>
             <div class="flex items-center gap-6">
+              <a href="https://github.com/onurmatik/feature-request" class="text-xs font-medium hover:underline">GitHub</a>
               <a href="https://featurerequest.io/onurmatik/feature-request/" class="text-xs font-medium text-[#6b7280] hover:text-[#111827]">Suggest features. Report a bug. Contact the founder.</a>
             </div>
           </div>
         </footer>
-        ${renderAuthModal("yourhandle", "you@indie.dev", "z-50")}
+        ${renderAuthModal()}
         ${renderPricingModal()}
       </div>`;
   }
@@ -1572,7 +1644,7 @@
             <div class="space-y-4"><div class="space-y-1"><div class="h-4 w-16 bg-[#f3f4f6] rounded mb-4"></div><div class="h-8 w-full bg-cyan-50 rounded"></div><div class="h-8 w-full bg-[#f9fafb] rounded"></div><div class="h-8 w-full bg-[#f9fafb] rounded"></div><div class="h-8 w-full bg-[#f9fafb] rounded"></div></div></div>
           </aside>
           <div class="w-full sm:w-80 border-r border-[#e5e7eb] bg-white">
-            <div class="space-y-4 border-b border-[#e5e7eb] p-4"><div class="flex justify-between items-center"><div class="h-4 w-20 bg-[#f3f4f6] rounded"></div><span class="h-6 w-20 rounded bg-[#06B6D4] text-[10px] font-bold uppercase tracking-wide text-white flex items-center justify-center">New</span></div><div class="h-8 w-full bg-[#f3f4f6] rounded"></div></div>
+            <div class="space-y-4 border-b border-[#e5e7eb] p-4"><div class="flex justify-between items-center"><div class="h-4 w-20 bg-[#f3f4f6] rounded"></div><span class="h-6 w-20 rounded bg-cyan-700 text-xs font-bold uppercase tracking-wide text-white flex items-center justify-center">New</span></div><div class="h-8 w-full bg-[#f3f4f6] rounded"></div></div>
             <div class="divide-y divide-[#e5e7eb]">
               ${SAMPLE_REQUESTS.map((request, index) => `
                 <div class="space-y-2 p-4 ${index === 0 ? "border-l-4 border-[#06B6D4] bg-cyan-50/40" : "border-l-4 border-transparent"}">
@@ -1602,46 +1674,52 @@
       </div>`;
   }
 
-  function renderAuthModal(signUpHandlePlaceholder = "yourhandle", signUpEmailPlaceholder = "you@example.com", overlayClassName = "z-50") {
-    if (!state.authMode) {
-      return "";
-    }
-    const isSignIn = state.authMode === "signIn";
-    return `
-      <div class="fixed inset-0 flex items-center justify-center bg-[#111827]/60 p-4 ${overlayClassName}" data-action="modal-backdrop" data-modal="auth">
-        <div class="w-full max-w-md overflow-hidden rounded-md-ds border border-[#e5e7eb] bg-white shadow-2xl">
-          <div class="border-b border-[#e5e7eb] bg-[#f9fafb] p-3">
-            <div class="grid grid-cols-2 gap-2 rounded-sm-ds bg-white p-1">
-              <button type="button" data-action="open-auth" data-mode="signIn" class="rounded-sm-ds px-3 py-2 text-xs font-bold uppercase tracking-wide ${isSignIn ? "bg-[#111827] text-white" : "text-[#6b7280] hover:text-[#111827]"}">Sign In</button>
-              <button type="button" data-action="open-auth" data-mode="signUp" class="rounded-sm-ds px-3 py-2 text-xs font-bold uppercase tracking-wide ${!isSignIn ? "bg-[#111827] text-white" : "text-[#6b7280] hover:text-[#111827]"}">Sign Up</button>
-            </div>
-          </div>
-          <div class="flex min-h-[374px] flex-col">
-            ${
-              isSignIn
-                ? `<form class="flex flex-1 flex-col" data-form="sign-in">
-                    <div class="flex-1 space-y-4 p-6">
-                      <h3 class="text-lg font-bold text-[#111827]">Welcome back</h3>
-                      <p class="text-sm text-[#6b7280]">We'll email you a one-time sign-in link.</p>
-                      <div class="space-y-1.5"><label for="sign-in-identity" class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]">Email or Handle</label><input id="sign-in-identity" type="text" autocomplete="username" data-bind="signInIdentity" value="${escapeAttr(state.signInIdentity)}" class="w-full rounded-sm-ds border border-[#e5e7eb] px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-[#06B6D4]" autofocus></div>
-                      ${state.authFeedback ? `<p role="status" class="text-xs text-[#6b7280]">${escapeHtml(state.authFeedback)}</p>` : ""}
-                    </div>
-                    <div class="flex justify-end gap-3 border-t border-[#e5e7eb] bg-[#f9fafb] p-3"><button type="button" data-action="close-auth" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="submit" class="rounded-sm-ds bg-[#06B6D4] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-cyan-600 disabled:opacity-50"${disabledAttr(state.isAuthSubmitting)}>Send sign-in link</button></div>
-                  </form>`
-                : `<form class="flex flex-1 flex-col" data-form="sign-up">
-                    <div class="flex-1 space-y-4 p-6">
-                      <h3 class="text-lg font-bold text-[#111827]">Create your account</h3>
-                      <p class="text-sm text-[#6b7280]">Set a public handle, then publish your first board.</p>
-                      <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]">Handle</label><input type="text" data-bind="signUpHandle" value="${escapeAttr(state.signUpHandle)}" class="w-full rounded-sm-ds border border-[#e5e7eb] px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-[#06B6D4]" placeholder="${escapeAttr(signUpHandlePlaceholder)}" autofocus></div>
-                      <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]">Email</label><input type="email" data-bind="signUpEmail" value="${escapeAttr(state.signUpEmail)}" class="w-full rounded-sm-ds border border-[#e5e7eb] px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-[#06B6D4]" placeholder="${escapeAttr(signUpEmailPlaceholder)}"></div>
-                      ${state.authFeedback ? `<p class="text-xs text-[#6b7280]">${escapeHtml(state.authFeedback)}</p>` : ""}
-                    </div>
-                    <div class="flex justify-end gap-3 border-t border-[#e5e7eb] bg-[#f9fafb] p-3"><button type="button" data-action="close-auth" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="submit" class="rounded-sm-ds bg-[#111827] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-black disabled:opacity-50"${disabledAttr(state.isAuthSubmitting)}>Create Account</button></div>
-                  </form>`
-            }
+  function linkExpiryText() {
+    const minutes = Math.ceil((state.linkExpiresAt - Date.now()) / 60000);
+    if (minutes <= 0) return "This link has expired. Request another below.";
+    return `Expires in ${minutes} minute${minutes === 1 ? "" : "s"}.`;
+  }
+
+  function renderAuthModal() {
+    if (!state.authMode) return "";
+    if (state.linkSentTo) {
+      return `<dialog data-action="modal-backdrop" data-modal="auth" aria-labelledby="sent-heading">
+        <div class="p-6 space-y-4">
+          <h2 id="sent-heading" class="text-xl font-bold">Check your inbox</h2>
+          <p class="break-words text-sm text-[#4b5563]">We sent a one-time link for <strong>${escapeHtml(state.linkSentTo)}</strong>. <span data-link-expiry>${linkExpiryText()}</span></p>
+          <p role="status" class="text-sm">${escapeHtml(state.authFeedback)}</p>
+          <div class="flex items-center justify-between gap-2">
+            <button type="button" data-action="resend-link" class="min-h-11 text-sm font-semibold text-cyan-800"${disabledAttr(state.isAuthSubmitting)}>Resend link</button>
+            <button type="button" data-action="close-auth" class="primary-action" autofocus>Done</button>
           </div>
         </div>
-      </div>`;
+      </dialog>`;
+    }
+    const signIn = state.authMode === "signIn";
+    return `<dialog data-action="modal-backdrop" data-modal="auth" aria-labelledby="auth-heading">
+      <form class="p-6 space-y-5" data-form="${signIn ? "sign-in" : "sign-up"}">
+        <div class="flex rounded-md-ds bg-[#f3f4f6] p-1 gap-1">
+          ${["signIn", "signUp"].map((mode) => `<button type="button" data-action="open-auth" data-mode="${mode}" aria-pressed="${state.authMode === mode}" class="flex-1 min-h-11 text-sm font-semibold rounded-sm-ds ${mode === state.authMode ? "bg-[#111827] text-white" : ""}">${mode === "signIn" ? "Sign in" : "Sign up"}</button>`).join("")}
+        </div>
+        <div>
+          <h2 id="auth-heading" class="text-xl font-bold">${signIn ? "Welcome back" : "Create your account"}</h2>
+          <p class="mt-1 text-sm text-[#4b5563]">${state.planAfterAuth ? "Verify your email to review Pro before checkout." : "We’ll email you a one-time sign-in link."}</p>
+        </div>
+        ${signIn ? `<label class="form-field">Email or handle
+          <input id="sign-in-identity" autocomplete="username" data-bind="signInIdentity" value="${escapeAttr(state.signInIdentity)}" required autofocus>
+        </label>` : `<label class="form-field">Handle
+          <input autocomplete="username" autocapitalize="none" data-bind="signUpHandle" value="${escapeAttr(state.signUpHandle)}" placeholder="your_team" required autofocus>
+        </label>
+        <label class="form-field">Email
+          <input type="email" autocomplete="email" data-bind="signUpEmail" value="${escapeAttr(state.signUpEmail)}" placeholder="you@example.com" required>
+        </label>`}
+        ${state.authFeedback ? `<p role="status" class="text-sm text-[#4b5563]">${escapeHtml(state.authFeedback)}</p>` : ""}
+        <div class="flex justify-end gap-4">
+          <button type="button" data-action="close-auth" class="text-sm font-semibold">Cancel</button>
+          <button type="submit" class="primary-action"${disabledAttr(state.isAuthSubmitting)}>${signIn ? "Send sign-in link" : "Create account"}</button>
+        </div>
+      </form>
+    </dialog>`;
   }
 
   function renderPricingModal() {
@@ -1650,18 +1728,18 @@
     }
     const selectedPlan = PRICING_PLANS.find((plan) => plan.id === state.selectedPlanId) || PRICING_PLANS[0];
     return `
-      <div class="fixed inset-0 z-[60] flex items-center justify-center bg-[#111827]/60 p-4" data-action="modal-backdrop" data-modal="pricing">
+      <dialog data-action="modal-backdrop" data-modal="pricing" aria-label="Choose your plan">
         <div class="w-full max-w-xl overflow-hidden rounded-md-ds border border-[#e5e7eb] bg-white shadow-2xl">
           <div class="px-6 py-5 border-b border-[#e5e7eb] bg-[#f9fafb]"><h3 class="text-lg font-bold text-[#111827]">Choose your plan</h3><p class="text-sm text-[#6b7280]">Select the billing option that matches your board needs.</p></div>
           <div class="p-6 space-y-4">
             <div class="grid gap-3 md:grid-cols-2">
-              ${PRICING_PLANS.map((plan) => `<button type="button" data-action="select-plan" data-plan="${escapeAttr(plan.id)}" class="border rounded-md-ds p-4 text-left transition-all ${state.selectedPlanId === plan.id ? "bg-cyan-50 border-[#06B6D4]" : "border-[#e5e7eb] hover:border-[#06B6D4]"}"><p class="text-xs font-mono text-[#6b7280] uppercase tracking-wide">${escapeHtml(plan.title)}</p><p class="mt-1 text-lg font-bold text-[#111827]">${escapeHtml(plan.name)}</p><p class="mt-2 text-sm text-[#6b7280]">${escapeHtml(plan.description)}</p></button>`).join("")}
+              ${PRICING_PLANS.map((plan) => `<button type="button" data-action="select-plan" data-plan="${escapeAttr(plan.id)}"${state.selectedPlanId === plan.id ? " autofocus" : ""} aria-pressed="${state.selectedPlanId === plan.id}" class="border rounded-md-ds p-4 text-left transition-all ${state.selectedPlanId === plan.id ? "bg-cyan-50 border-[#06B6D4]" : "border-[#e5e7eb] hover:border-[#06B6D4]"}"><p class="text-xs font-mono text-[#6b7280] uppercase tracking-wide">${escapeHtml(plan.title)}</p><p class="mt-1 text-lg font-bold text-[#111827]">${escapeHtml(plan.name)}${state.selectedPlanId === plan.id ? icon("check", 16, "inline ml-2") : ""}</p><p class="mt-2 text-sm text-[#6b7280]">${escapeHtml(plan.description)}</p></button>`).join("")}
             </div>
-            ${state.pricingFeedback ? `<p class="text-sm text-[#dc2626]">${escapeHtml(state.pricingFeedback)}</p>` : ""}
-            <div class="flex items-center justify-end gap-3"><button type="button" data-action="close-pricing" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="submit-pricing" class="px-5 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all disabled:opacity-50"${disabledAttr(state.isPricingSubmitting)}>${state.isPricingSubmitting ? "Please wait..." : escapeHtml(selectedPlan.cta || "Continue")}</button></div>
+            ${state.pricingFeedback ? `<p role="status" class="text-sm text-[#dc2626]">${escapeHtml(state.pricingFeedback)}</p>` : ""}
+            <div class="flex items-center justify-end gap-3"><button type="button" data-action="close-pricing" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="submit-pricing" class="px-5 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all disabled:opacity-50"${disabledAttr(state.isPricingSubmitting)}>${state.isPricingSubmitting ? "Please wait..." : selectedPlan.id === "pro_30" && state.isAuthenticated ? "Continue to checkout" : escapeHtml(selectedPlan.cta)}</button></div>
           </div>
         </div>
-      </div>`;
+      </dialog>`;
   }
 
   function renderApplication(computed) {
@@ -1671,8 +1749,12 @@
     return `
       <div class="app-viewport flex flex-col bg-[#f3f4f6] text-[#111827]">
         ${renderAppHeader(computed)}
+        ${state.statusLine && !state.isIssueDetailOpen && !state.isNewIssueOpen && state.view !== "projectSettings" ?
+          `<div class="bg-white border-b px-4 py-2 text-sm" role="status">${escapeHtml(state.statusLine)}
+            ${state.statusLine === "Project archived." ? '<a class="underline text-cyan-800" href="/settings/" data-action="settings-nav" data-section="general">Archived projects</a>' : ""}
+          </div>` : ""}
         <div class="flex-1 flex overflow-hidden">
-          ${state.ownerHandle || state.view === "messages" || computed.isGlobalSettingsView ? renderSidebar(computed) : ""}
+          ${(state.ownerHandle || state.view === "messages" || computed.isGlobalSettingsView) && !computed.needsFirstBoard && state.view !== "newProject" ? renderSidebar(computed) : ""}
           <div class="flex-1 flex overflow-hidden">
             ${
               state.view === "issues"
@@ -1690,7 +1772,7 @@
           </div>
         </div>
         ${renderContactModal()}
-        ${renderAuthModal("your_team", "you@company.com", "z-[120]")}
+        ${renderAuthModal()}
         ${renderUpgradeModal()}
         ${renderDeleteModal(computed)}
       </div>`;
@@ -1725,12 +1807,12 @@
                   ? `<a href="/${escapeAttr(messagesNavbarHandle)}/" class="hover:text-[#111827]">${escapeHtml(messagesNavbarHandle)}</a><span class="text-[#d1d5db] font-mono">/</span><span class="text-[#111827] font-semibold truncate">Contact</span>`
                   : state.view === "messages"
                     ? `<span class="text-[#111827] font-semibold">messages</span>`
-                    : `<a href="/${escapeAttr(state.ownerHandle || "")}/" class="hover:text-[#111827]">${escapeHtml(state.ownerHandle || "owner")}</a><span class="text-[#d1d5db] font-mono">/</span><span class="text-[#111827] font-semibold truncate">${escapeHtml(selectedProject ? selectedProject.name : "All Projects")}</span>${computed.isOwnerViewer ? `<a href="${projectFormUrl}" data-action="open-project-form" class="ml-2 p-1 rounded flex items-center text-[#6b7280] hover:text-[#111827] hover:bg-[#f3f4f6] transition-colors" aria-label="Create New Project" title="Create New Project">${icon("plus", 18)}</a>` : ""}`
+                    : `<a href="/${escapeAttr(state.ownerHandle || "")}/" class="hover:text-[#111827]">${escapeHtml(state.ownerHandle || "owner")}</a><span class="text-[#d1d5db] font-mono">/</span><span class="text-[#111827] font-semibold truncate">${escapeHtml(selectedProject ? selectedProject.name : "All Projects")}</span>${computed.isOwnerViewer && state.projects.length && state.view !== "newProject" ? `<a href="${projectFormUrl}" data-action="open-project-form" class="ml-2 p-1 rounded flex items-center text-[#6b7280] hover:text-[#111827] hover:bg-[#f3f4f6] transition-colors" aria-label="Create New Project" title="Create New Project">${icon("plus", 18)}</a>` : ""}`
             }
           </nav>
         </div>
         <div class="flex items-center gap-3">
-          ${computed.isOwnerViewer ? `<a href="${projectFormUrl}" data-action="open-project-form" aria-label="Create New Project" class="md:hidden p-1 rounded flex items-center text-[#6b7280] hover:text-[#111827] hover:bg-[#f3f4f6] transition-colors" title="Create New Project">${icon("plus", 18)}</a>` : ""}
+          ${computed.isOwnerViewer && state.projects.length && state.view !== "newProject" ? `<a href="${projectFormUrl}" data-action="open-project-form" aria-label="Create New Project" class="md:hidden p-1 rounded flex items-center text-[#6b7280] hover:text-[#111827] hover:bg-[#f3f4f6] transition-colors" title="Create New Project">${icon("plus", 18)}</a>` : ""}
           ${
             state.isAuthenticated
               ? renderProfileMenu(computed)
@@ -1744,7 +1826,7 @@
     const dashboardHandle = normalizeHandle(state.currentUserHandle);
     return `
       <div class="relative" data-profile-menu>
-        <button type="button" data-action="toggle-profile" class="flex items-center gap-2 rounded-sm-ds border border-transparent px-2 py-1 transition-colors hover:border-[#e5e7eb] hover:bg-[#f8fafc]">
+        <button type="button" data-action="toggle-profile" aria-label="Account menu" aria-expanded="${state.isProfileMenuOpen}" class="flex items-center gap-2 rounded-sm-ds border border-transparent px-2 py-1 transition-colors hover:border-[#e5e7eb] hover:bg-[#f8fafc]">
           <span class="text-xs font-mono text-[#6b7280]">${escapeHtml(state.currentUserHandle || "user")}</span>
           ${userAvatar(state.currentUserAvatarUrl, state.currentUserHandle || "user")}
           ${icon("chevron-down", 14, "text-[#6b7280]")}
@@ -1757,6 +1839,7 @@
                 <a href="/messages" class="flex w-full items-center gap-2 px-3 py-2 text-sm text-[#111827] hover:bg-[#f3f4f6]">${icon("message", 16)}Messages</a>
                 <div class="h-px bg-[#e5e7eb] my-1"></div>
                 <div class="px-3 pt-2 pb-1"><p class="text-[10px] font-mono font-bold text-[#9ca3af] uppercase tracking-wider">Integrations</p></div>
+                <a href="/settings/" data-action="settings-nav" data-section="general" class="flex w-full items-center gap-2 px-3 py-2 text-sm hover:bg-[#f3f4f6]">${icon("settings", 16)}Settings</a>
                 <a href="/settings/api" data-action="settings-nav" data-section="api" class="flex w-full items-center gap-2 px-3 py-2 text-sm text-[#111827] hover:bg-[#f3f4f6]">${icon("key", 16)}API Access</a>
                 <a href="/settings/connect-agent" data-action="settings-nav" data-section="connect-agent" class="flex w-full items-center gap-2 px-3 py-2 text-sm text-[#111827] hover:bg-[#f3f4f6]">${icon("bot", 16)}Agent Integration</a>
                 <div class="h-px bg-[#e5e7eb] my-1"></div>
@@ -1899,7 +1982,7 @@
       ownerHandle === computed.sidebarProjectsOwnerHandle;
     const trailing = [
       openIssuesCount > 0
-        ? `<span class="shrink-0 rounded-sm-ds border border-cyan-100 bg-white px-1.5 py-0.5 text-[10px] font-mono font-bold leading-none text-[#06B6D4]">${openIssuesCount}</span>`
+        ? `<span class="shrink-0 rounded-sm-ds border border-cyan-100 bg-white px-1.5 py-0.5 text-[10px] font-mono font-bold leading-none text-[#06B6D4]">${openIssuesCount} open</span>`
         : "",
       canManage
         ? `<a href="${escapeAttr(projectSettingsUrl(ownerHandle, slug))}" data-action="open-project-settings" data-owner="${escapeAttr(ownerHandle)}" data-slug="${escapeAttr(slug)}" class="text-[#9ca3af] hover:text-[#111827] p-1 rounded-sm-ds transition-colors" title="Project Settings" aria-label="Project settings for ${escapeAttr(project.name)}">${icon("settings", 16)}</a>`
@@ -1972,50 +2055,101 @@
     return `<div class="space-y-2 md:hidden"><p class="text-[10px] font-mono font-bold uppercase tracking-widest text-[#9ca3af]">Settings</p><div class="grid grid-cols-1 sm:grid-cols-3 gap-2">${renderSettingsNavItems(computed, true)}</div></div>`;
   }
 
-  function emptyRequestsText() {
-    if (!state.selectedProjectSlug) {
-      return state.typeFilter || state.statusFilter || state.priorityFilter || state.searchQuery.trim()
-        ? "No requests found for this filter."
-        : "Select a project to narrow the request list.";
+  function renderMobileProjects(computed) {
+    const title = state.selectedProjectSlug ? computed.selectedProject?.name || "Projects" : "All Projects";
+    return `<details class="mobile-project-picker md:hidden" data-panel="projects:${escapeAttr(boardUrl(state.selectedProjectSlug))}">
+      <summary class="flex cursor-pointer min-w-0 min-h-11 items-center gap-1 text-sm font-bold">
+        <span class="truncate">${escapeHtml(title)}</span>${icon("chevron-down", 16, "shrink-0")}
+      </summary>
+      ${state.projects.length > 1 && state.selectedProjectSlug ? `<a href="${escapeAttr(boardUrl())}" data-action="navigate-project" data-slug="" class="inline-flex min-h-11 items-center text-sm font-bold">All Projects</a>` : ""}
+      ${!computed.isSidebarOwnerViewer ? computedSidebarHeaderAction(computed) : ""}
+      ${state.projects.map((project) => renderProjectSidebarRow(project, computed, { canManage: true })).join("")}
+      ${state.interactedProjects.map((project) => renderProjectSidebarRow(project, computed, { showOwnerMeta: true })).join("")}
+    </details>`;
+  }
+
+  function renderBoardStart(computed) {
+    const project = computed.selectedProject || (state.projects.length === 1 ? state.projects[0] : null);
+    if (computed.needsFirstBoard) {
+      return `<main class="board-start">
+        <div class="start-content">
+          ${icon("folder", 32, "text-cyan-800")}
+          <h1>Welcome, @${escapeHtml(state.currentUserHandle)}</h1>
+          <p>Collect requests and bug reports on a public board.</p>
+          <a class="primary-action" data-action="open-project-form" href="/${escapeAttr(state.ownerHandle)}/projects/new/">Create your first board</a>
+          ${state.interactedProjects.length ? `<div class="w-full text-left">${renderProjectAccordionSection({
+            sectionKey: "interacted", title: computed.interactedProjectsTitle, projects: state.interactedProjects,
+            computed, canManage: false, showOwnerMeta: true,
+          })}</div>` : ""}
+        </div>
+      </main>`;
     }
-    if (state.typeFilter || state.statusFilter || state.priorityFilter || state.searchQuery.trim()) {
-      return "No requests match the active filters. Change filters or choose All Statuses to include completed requests.";
-    }
-    return "No requests yet for this project.";
+    const share = project && computed.isOwnerViewer;
+    return `<main class="board-start">
+      <div class="md:hidden w-full px-4 py-2">${renderMobileProjects(computed)}</div>
+      <div class="start-content">
+        ${icon("message-square", 32, "text-cyan-800")}
+        <h1>${escapeHtml(project?.name || (state.projects.length ? "All Projects" : "No public boards yet"))}</h1>
+        ${share ? `
+          <p>Share this public board to collect your first request.</p>
+          <a class="text-sm break-all text-cyan-800 hover:underline" href="${escapeAttr(boardUrl(project.slug))}">${escapeHtml(window.location.host + boardUrl(project.slug))}</a>
+          <div class="flex flex-wrap justify-center items-center gap-3">
+            <button type="button" class="primary-action" data-action="copy-board-link" data-slug="${escapeAttr(project.slug)}">${icon("copy", 16)}Copy board link</button>
+            <a class="secondary-action" href="${escapeAttr(projectSettingsUrl(state.ownerHandle, project.slug, "widget"))}" data-action="open-project-settings" data-slug="${escapeAttr(project.slug)}" data-tab="widget">Install widget</a>
+          </div>
+          <span role="status" class="text-sm">${escapeHtml(state.boardCopyStatus)}</span>` : state.projects.length ? "<p>No requests yet.</p>" : ""}
+        ${state.projects.length ? `<button type="button" data-action="open-new-issue" class="${share ? "min-h-11 text-sm font-semibold text-cyan-800" : "primary-action"}">New Request</button>` : ""}
+      </div>
+    </main>`;
   }
 
   function renderIssuesView(computed) {
-    const mobileFocusedPane = state.isNewIssueOpen
+    const empty = state.requestsStatus === "ready" && !state.hasRequests;
+    const failed = state.requestsStatus === "failed" || state.projectsStatus === "failed";
+    const busy = state.requestsStatus === "loading";
+    const detail = state.isNewIssueOpen
       ? renderNewIssuePane()
-      : state.isIssueDetailOpen && computed.selectedIssue
-        ? renderIssueDetail(computed, { showBackButton: true })
-        : "";
-    const issueListDisplayClass = mobileFocusedPane ? "hidden lg:flex" : "flex";
-    return `
-      <div class="flex-1 flex overflow-hidden">
-        ${mobileFocusedPane ? `<section class="mobile-issue-pane flex-1 bg-white flex-col overflow-hidden">${mobileFocusedPane}</section>` : ""}
-        <section class="${issueListDisplayClass} issue-list-shell w-full lg:w-[380px] border-r border-[#e5e7eb] bg-white flex-col shrink-0">
-          <div class="p-4 border-b border-[#e5e7eb] space-y-3">
-            <div class="mobile-project-picker md:hidden space-y-3">${renderBoardProjectsSection(computed)}</div>
-            <div class="flex items-center justify-between gap-3"><h2 class="text-sm font-bold uppercase tracking-widest text-[#6b7280]">Requests</h2><button type="button" data-action="open-new-issue" class="px-3 py-1.5 bg-[#06B6D4] text-white text-[10px] font-bold rounded-sm-ds hover:bg-cyan-600 shadow-sm transition-all uppercase tracking-wide disabled:opacity-45 disabled:cursor-not-allowed"${disabledAttr(!state.projects.length)}>New Request</button></div>
-            <div class="relative">${icon("search", 16, "absolute left-3 top-1/2 -translate-y-1/2 text-[#d1d5db]")}<input data-bind="searchQuery" value="${escapeAttr(state.searchQuery)}" type="text" placeholder="Filter issues..." class="w-full pl-9 pr-3 py-2 bg-[#f3f4f6] border border-[#e5e7eb] text-xs rounded-sm-ds focus:ring-1 focus:ring-[#06B6D4] outline-none"></div>
-            <div class="grid grid-cols-3 gap-2">
-              <select data-bind="typeFilter" class="text-[11px] font-medium bg-white border border-[#e5e7eb] rounded-sm-ds px-2 py-1 outline-none">${renderOptions(TYPE_OPTIONS, state.typeFilter)}</select>
-              <select data-bind="statusFilter" class="text-[11px] font-medium bg-white border border-[#e5e7eb] rounded-sm-ds px-2 py-1 outline-none">${renderOptions(STATUS_OPTIONS, state.statusFilter)}</select>
-              <select data-bind="priorityFilter" class="text-[11px] font-medium bg-white border border-[#e5e7eb] rounded-sm-ds px-2 py-1 outline-none">${renderOptions(PRIORITY_OPTIONS, state.priorityFilter)}</select>
-            </div>
-            <div class="flex items-center justify-between"><span class="text-xs ${state.statusError ? "text-[#dc2626]" : "text-[#6b7280]"}">${escapeHtml(state.statusLine)}</span><button type="button" data-action="reset-filters" class="text-[10px] font-mono font-bold text-[#6b7280] hover:text-[#111827] uppercase">Reset</button></div>
+      : state.isIssueDetailOpen && computed.selectedIssue ? renderIssueDetail(computed) : "";
+    if (!detail && !failed && (computed.needsFirstBoard || empty)) return renderBoardStart(computed);
+    if (!detail && (failed || (!state.issues.length && state.requestsStatus !== "ready"))) {
+      return `<main class="board-start"><div class="start-content">
+        <p role="status">${failed ? "Could not load the board." : "Loading board…"}</p>
+        ${failed ? '<button type="button" class="secondary-action" data-action="retry-board">Try again</button>' : ""}
+      </div></main>`;
+    }
+    const count = computed.filteredIssues.length;
+    const total = computed.totalMatches;
+    const countText = state.searchQuery.trim() ? `${count} of ${total} requests` : `${count} request${count === 1 ? "" : "s"}`;
+    const list = empty ? "" : `
+      <section class="${detail ? "hidden lg:flex" : "flex"} issue-list-shell w-full lg:w-[380px] border-r border-[#e5e7eb] bg-white flex-col shrink-0">
+        <div class="request-tools p-4 border-b border-[#e5e7eb] space-y-2">
+          <div class="relative md:flex items-center justify-between gap-3">
+            ${renderMobileProjects(computed)}
+            <h2 class="hidden md:block text-sm font-bold">Requests</h2>
+            <button type="button" data-action="open-new-issue" class="primary-action absolute right-0 top-0 md:static shrink-0">New Request</button>
           </div>
-          <div data-list="requests" data-preserve-scroll="requests:${escapeAttr(state.ownerHandle)}:${escapeAttr(state.selectedProjectSlug)}" class="issue-list-scroll flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
-            ${
-              !computed.filteredIssues.length
-                ? `<div class="p-4 text-sm text-[#6b7280]">${emptyRequestsText()}</div>`
-                : computed.filteredIssues.map((issue) => renderIssueRow(issue, computed.projectsById.get(issue.project_id), state.isIssueDetailOpen && computed.selectedIssue?.id === issue.id)).join("")
-            }
+          <div class="relative">${icon("search", 16, "absolute left-3 top-1/2 -translate-y-1/2 text-[#6b7280]")}
+            <input aria-label="Search requests" data-bind="searchQuery" value="${escapeAttr(state.searchQuery)}" type="search" placeholder="Search requests" class="w-full pl-9 pr-3 py-2 border rounded-sm-ds text-sm">
           </div>
-        </section>
-        <main class="hidden lg:flex flex-1 bg-white flex-col overflow-hidden">${state.isNewIssueOpen ? renderNewIssuePane() : state.isIssueDetailOpen && computed.selectedIssue ? renderIssueDetail(computed) : `<div class="p-10 text-[#6b7280]">Select a request to view details.</div>`}</main>
-      </div>`;
+          <div class="grid grid-cols-3 gap-2">
+            <select data-bind="typeFilter" aria-label="Filter by type">${renderOptions(TYPE_OPTIONS, state.typeFilter)}</select>
+            <select data-bind="statusFilter" aria-label="Filter by status">${renderOptions(STATUS_OPTIONS, state.statusFilter)}</select>
+            <select data-bind="priorityFilter" aria-label="Filter by priority">${renderOptions(PRIORITY_OPTIONS, state.priorityFilter)}</select>
+          </div>
+          <div class="flex items-center justify-between"><span role="status" class="text-xs text-[#4b5563]">${busy ? "Loading requests…" : escapeHtml(countText)}</span>
+            <button type="button" data-action="reset-filters" class="px-2 text-xs font-semibold text-cyan-800">Reset</button>
+          </div>
+        </div>
+        <div data-list="requests" data-preserve-scroll="requests:${escapeAttr(state.ownerHandle)}:${escapeAttr(state.selectedProjectSlug)}" class="issue-list-scroll flex-1 overflow-y-auto divide-y divide-[#e5e7eb]">
+          ${count ? computed.filteredIssues.map((issue) => renderIssueRow(issue, computed.projectsById.get(issue.project_id), state.isIssueDetailOpen && computed.selectedIssue?.id === issue.id)).join("") :
+            busy ? "" : `<div class="p-5 text-sm text-center"><p>No matching requests.</p><button type="button" data-action="clear-filters" class="min-h-11 text-cyan-800 font-semibold">Clear filters</button></div>`}
+        </div>
+      </section>`;
+    return `<div class="flex-1 flex overflow-hidden">
+      ${list}
+      ${detail ? `<main class="flex flex-1 min-w-0 bg-white flex-col overflow-hidden">${detail}</main>` :
+        count ? '<main class="hidden lg:flex flex-1 items-center justify-center bg-white text-sm text-[#4b5563]">Select a request to view details.</main>' : ""}
+    </div>`;
   }
 
   function renderIssueRow(issue, project, active) {
@@ -2026,87 +2160,127 @@
       : "";
     return `
       <a href="${escapeAttr(href)}" data-action="select-issue" data-id="${issue.id}"${active ? ' aria-current="page"' : ""} class="issue-list-item block w-full text-left p-4 transition-colors group focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-600 ${active ? "bg-cyan-50/50 border-l-4 border-[#06B6D4]" : "hover:bg-[#f9fafb] border-l-4 border-transparent"}">
-        <div class="flex items-center gap-2 mb-1"><span class="text-[10px] font-mono font-bold text-[#6b7280]">#${issue.id}</span>${source}<span class="ml-auto shrink-0 text-[10px] text-[#6b7280]">${formatRelativeDate(issue.created_at)}</span></div>
-        <h3 class="text-sm leading-tight mb-2 break-words ${active ? "font-semibold text-[#111827] group-hover:text-[#06B6D4]" : "font-medium text-[#111827]"}">${escapeHtml(issue.title)}</h3>
+        <div class="flex items-center gap-2 mb-1"><span class="text-xs font-mono font-bold text-[#6b7280]">#${issue.id}</span>${source}<span class="ml-auto shrink-0 text-xs text-[#6b7280]">${formatRelativeDate(issue.created_at)}</span></div>
+        <h3 class="text-sm leading-tight mb-2 break-words ${active ? "font-semibold text-[#111827] group-hover:text-cyan-800" : "font-medium text-[#111827]"}">${escapeHtml(issue.title)}</h3>
         <div class="flex items-center gap-2 flex-wrap">
-          <span class="px-1.5 py-0.5 bg-white border text-[9px] font-mono font-bold rounded uppercase ${typeTone(issue.issue_type)}">${toReadableType(issue.issue_type)}</span>
-          <span class="px-1.5 py-0.5 bg-white border text-[9px] font-mono font-bold rounded uppercase ${priorityTone(issue.priority)}">${toReadablePriority(issue.priority)}</span>
-          <span class="px-1.5 py-0.5 bg-white border text-[9px] font-mono font-bold rounded uppercase ${statusTone(issue.status)}">${toReadableStatus(issue.status)}</span>
-          <div class="flex-1"></div><div class="flex items-center gap-1 text-[#6b7280]">${icon("thumbs-up", 14)}<span class="text-[10px] font-mono font-bold">${Number(issue.upvotes_count || 0)}</span></div>
+          <span class="px-1.5 py-0.5 bg-white border text-[11px] font-semibold rounded ${typeTone(issue.issue_type)}">${toReadableType(issue.issue_type)}</span>
+          <span class="px-1.5 py-0.5 bg-white border text-[11px] font-semibold rounded ${priorityTone(issue.priority)}">${toReadablePriority(issue.priority)}</span>
+          <span class="px-1.5 py-0.5 bg-white border text-[11px] font-semibold rounded ${statusTone(issue.status)}">${toReadableStatus(issue.status)}</span>
+          <div class="flex-1"></div><div class="flex items-center gap-1 text-[#6b7280]">${icon("thumbs-up", 14)}<span class="text-xs font-mono font-bold">${Number(issue.upvotes_count || 0)}</span></div>
         </div>
       </a>`;
   }
 
-  function renderNewIssuePane() {
-    const projectPicker = !state.selectedProjectSlug ? `
-      <label class="block space-y-1.5"><span class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Project</span>
-        <select data-bind="newIssueProjectId" required class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm bg-white"${disabledAttr(state.isNewIssueSubmitting)}>
-          <option value="" disabled${selectedAttr("", state.newIssueProjectId)}>Choose a project</option>
-          ${state.projects.map((project) => `<option value="${project.id}"${selectedAttr(String(project.id), state.newIssueProjectId)}>${escapeHtml(project.name)}</option>`).join("")}
-        </select>
-      </label>` : "";
-    return `
-      <div data-preserve-scroll="new-request" class="flex-1 overflow-y-auto px-4 py-5 md:px-8 space-y-4">
-        <h1 class="text-2xl font-bold text-[#111827]">Create New Request</h1>
-        ${projectPicker}
-        <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Title</label><input data-bind="newIssueTitle" value="${escapeAttr(state.newIssueTitle)}" type="text" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div>
-        <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Description</label><textarea data-bind="newIssueDescription" rows="5" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-y">${escapeHtml(state.newIssueDescription)}</textarea></div>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Issue Type</label><select data-bind="newIssueType" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"><option value="feature"${selectedAttr("feature", state.newIssueType)}>Feature</option><option value="bug"${selectedAttr("bug", state.newIssueType)}>Bug</option></select></div>
-          <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Priority</label><select data-bind="newIssuePriority" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none">${renderOptions(PRIORITY_OPTIONS.filter((option) => option.value), state.newIssuePriority)}</select></div>
-        </div>
-        ${state.newIssueFeedback ? `<p class="${state.newIssueFeedback.toLowerCase().includes("rejected by moderation") ? "text-xs text-[#b91c1c]" : "text-xs text-[#6b7280]"}">${escapeHtml(state.newIssueFeedback)}</p>` : ""}
-        <div class="flex justify-end gap-3"><button type="button" data-action="close-new-issue" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="submit-new-issue" class="px-4 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all shadow-sm disabled:opacity-45"${disabledAttr(state.isNewIssueSubmitting)}>Create Request</button></div>
-      </div>`;
+  function showFieldError(field, message) {
+    state.fieldError = field;
+    if (field === "projectNameDraft") state.newProjectFeedback = message;
+    else if (field === "issueTitleDraft") state.issueEditFeedback = message;
+    else state.newIssueFeedback = message;
+    render();
+    root.querySelector(`[data-bind="${field}"]`)?.focus?.();
   }
 
-  function renderIssueDetail(computed, options = {}) {
+  function invalidAttributes(field) {
+    return state.fieldError === field ? ` aria-invalid="true" aria-describedby="${field}-error"` : "";
+  }
+
+  function fieldError(field, message) {
+    return state.fieldError === field
+      ? `<p class="text-sm text-[#b91c1c]" role="alert" id="${field}-error">${escapeHtml(message)}</p>`
+      : "";
+  }
+
+  function renderNewIssuePane() {
+    const project = state.projects.find((item) => item.slug === state.selectedProjectSlug);
+    return `
+      <form data-form="new-request" novalidate data-preserve-scroll="new-request" class="flex-1 overflow-y-auto p-5 md:p-8 space-y-5">
+        <header class="flex flex-wrap items-center justify-between gap-2">
+          <h1 class="text-xl font-bold break-words">New request${project ? ` · ${escapeHtml(project.name)}` : ""}</h1>
+          <span class="public-label">Public</span>
+        </header>
+        ${!project ? `<div class="form-field">
+          <label for="request-project">Project</label>
+          <select id="request-project" data-bind="newIssueProjectId" required${invalidAttributes("newIssueProjectId")}${disabledAttr(state.isNewIssueSubmitting)}>
+            <option value="" disabled${selectedAttr("", state.newIssueProjectId)}>Choose a project</option>
+            ${state.projects.map((item) => `<option value="${item.id}"${selectedAttr(String(item.id), state.newIssueProjectId)}>${escapeHtml(item.name)}</option>`).join("")}
+          </select>
+          ${fieldError("newIssueProjectId", state.newIssueFeedback)}
+        </div>` : ""}
+        <div class="form-field">
+          <label for="request-title">Title</label>
+          <input id="request-title" data-bind="newIssueTitle" value="${escapeAttr(state.newIssueTitle)}" required${invalidAttributes("newIssueTitle")}>
+          ${fieldError("newIssueTitle", state.newIssueFeedback)}
+        </div>
+        <label class="form-field">Description (optional)
+          <textarea data-bind="newIssueDescription" rows="4">${escapeHtml(state.newIssueDescription)}</textarea>
+        </label>
+        <div class="grid grid-cols-2 gap-4">
+          <label class="form-field">Type
+            <select data-bind="newIssueType">${renderOptions(TYPE_OPTIONS.filter((option) => option.value), state.newIssueType)}</select>
+          </label>
+          <label class="form-field">Priority
+            <select data-bind="newIssuePriority">${renderOptions(PRIORITY_OPTIONS.filter((option) => option.value), state.newIssuePriority)}</select>
+          </label>
+        </div>
+        ${state.newIssueFeedback && !state.fieldError ? `<p role="status" class="text-sm">${escapeHtml(state.newIssueFeedback)}</p>` : ""}
+        <div class="flex flex-wrap justify-end gap-3">
+          <button type="button" data-action="close-new-issue" class="secondary-action">Cancel</button>
+          <button type="submit" class="primary-action"${disabledAttr(state.isNewIssueSubmitting)}>${state.isNewIssueSubmitting ? "Creating…" : "Create request"}</button>
+        </div>
+      </form>`;
+  }
+
+  function renderIssueDetail(computed) {
     const issue = computed.selectedIssue;
     const draft = draftFor("comment", issue.id);
-    const showBackButton = Boolean(options.showBackButton);
-    const canEditSelectedIssue =
-      state.isAuthenticated &&
-      issue &&
-      (computed.isOwnerViewer || normalizeHandle(issue.author_handle) === normalizeHandle(state.currentUserHandle));
+    const voted = state.vote?.upvoted;
+    const voteFailed = state.vote?.failed;
+    const loadingVote = state.isAuthenticated && !state.vote;
+
+    const canEditSelectedIssue = state.isAuthenticated &&
+      (computed.isOwnerViewer || issue.author_id === state.currentUserId);
     return `
-      <header class="px-4 py-3 md:px-8 border-b border-[#e5e7eb] flex flex-col md:flex-row md:items-center md:justify-between gap-3 shrink-0">
-        <div class="flex flex-col gap-3">
-          ${showBackButton ? `<button type="button" data-action="back-to-request-list" class="inline-flex items-center gap-1 text-xs font-bold uppercase tracking-wide text-[#6b7280] hover:text-[#111827]">${icon("chevron-left", 14)}Requests</button>` : ""}
-          <div class="flex flex-wrap items-center gap-3">
-          <button type="button" data-action="upvote" class="flex items-center gap-1.5 px-3 py-1.5 border border-[#e5e7eb] rounded-sm-ds text-[#111827] font-semibold text-xs hover:bg-[#f3f4f6] transition-colors disabled:opacity-50"${disabledAttr(state.isIssueUpdating)}>${icon("thumbs-up", 18, "text-[#06B6D4]")}Upvote (${Number(issue.upvotes_count || 0)})</button>
-          <div class="hidden sm:block h-4 w-[1px] bg-[#e5e7eb]"></div>
-          <div class="flex items-center gap-2">${userAvatar(issue.author_avatar_url, issue.author_display_name || issue.author_handle || `user-${issue.author_id}`, "w-6 h-6", "bg-cyan-50 border border-cyan-100 text-[#06B6D4]", "text-[9px] font-bold")}<span class="text-[10px] font-mono text-[#6b7280] uppercase">Created by ${escapeHtml(issue.author_display_name || `@${issue.author_handle || `user-${issue.author_id}`}`)} • ${formatLongDate(issue.created_at)}</span></div>
-          </div>
+      <header class="request-actions px-4 py-2 border-b border-[#e5e7eb] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" data-action="back-to-request-list" class="lg:hidden inline-flex min-h-11 items-center gap-1 text-xs font-bold text-[#4b5563]">${icon("chevron-left", 14)}Requests</button>
+          <button type="button" data-action="upvote" class="secondary-action" aria-pressed="${Boolean(voted)}"${disabledAttr(state.isIssueUpdating || loadingVote)}>
+            ${icon(voted ? "check" : "thumbs-up", 16)}
+            ${voteFailed ? "Retry vote status" : loadingVote ? "Loading vote…" : `${voted ? "Upvoted" : "Upvote"} (${Number(issue.upvotes_count || 0)})`}
+          </button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <button type="button" data-action="copy-issue-url" class="inline-flex items-center gap-1.5 border border-[#e5e7eb] rounded-sm-ds px-2 py-1.5 text-xs font-bold text-[#6b7280] hover:bg-[#f3f4f6] hover:text-[#111827] transition-colors" title="${state.issueCopiedAction === "share" ? "Issue URL copied" : "Copy issue URL"}">${icon(state.issueCopiedAction === "share" ? "check" : "link", 14, state.issueCopiedAction === "share" ? "text-[#16a34a]" : "")}Share</button>
-          <button type="button" data-action="copy-issue-agent-prompt" class="inline-flex items-center gap-1.5 border border-[#e5e7eb] rounded-sm-ds px-2 py-1.5 text-xs font-bold text-[#6b7280] hover:bg-[#f3f4f6] hover:text-[#111827] transition-colors" title="${state.issueCopiedAction === "prompt" ? "Agent prompt copied" : "Copy agent prompt for this issue"}">${icon(state.issueCopiedAction === "prompt" ? "check" : "bot", 14, state.issueCopiedAction === "prompt" ? "text-[#16a34a]" : "")}Prompt</button>
-          <div class="flex items-center gap-2 border border-[#e5e7eb] rounded-sm-ds px-2 py-1"><label class="text-[10px] font-mono text-[#6b7280] uppercase">Status</label><select data-patch-issue="true" data-field="status" class="text-xs font-bold text-[#16a34a] bg-transparent outline-none cursor-pointer disabled:cursor-not-allowed"${disabledAttr(!state.isAuthenticated || state.isIssueUpdating || (issue.status === "declined" && !computed.isOwnerViewer))}>${renderOptions(computed.isOwnerViewer || issue.status === "declined" ? DETAIL_STATUS_OPTIONS : DETAIL_STATUS_OPTIONS.filter((option) => option.value !== "declined"), issue.status)}</select></div>
-          <div class="flex items-center gap-2 border border-[#e5e7eb] rounded-sm-ds px-2 py-1"><label class="text-[10px] font-mono text-[#6b7280] uppercase">Priority</label><select data-patch-issue="true" data-field="priority" class="text-xs font-bold text-[#f59e0b] bg-transparent outline-none cursor-pointer disabled:cursor-not-allowed"${disabledAttr(!state.isAuthenticated || state.isIssueUpdating)}>${renderOptions(PRIORITY_OPTIONS.filter((option) => option.value), String(issue.priority))}</select></div>
+          <button type="button" data-action="copy-issue-url" class="inline-flex min-h-11 min-w-11 justify-center items-center gap-1.5 border border-[#e5e7eb] rounded-sm-ds px-2 py-1.5 text-xs font-bold text-[#6b7280] hover:bg-[#f3f4f6] hover:text-[#111827] transition-colors" title="${state.issueCopiedAction === "share" ? "Issue URL copied" : "Copy issue URL"}">${icon(state.issueCopiedAction === "share" ? "check" : "link", 14, state.issueCopiedAction === "share" ? "text-[#16a34a]" : "")}<span class="sr-only sm:not-sr-only">Share</span></button>
         </div>
       </header>
+      ${state.statusLine ? `<p role="status" class="px-4 py-2 text-sm ${state.statusError ? "text-rose-700" : "text-cyan-800"}">${escapeHtml(state.statusLine)}</p>` : ""}
       <div class="flex-1 overflow-hidden flex flex-col">
-        <div class="flex-1 overflow-y-auto px-4 py-5 md:px-8 space-y-8">
-          ${renderScopeAssessmentBanner(computed)}
-          <div>${state.isIssueEditOpen ? renderIssueEditForm() : renderIssueDisplay(issue, canEditSelectedIssue)}</div>
+        <div data-preserve-scroll="issue:${issue.id}" class="flex-1 overflow-y-auto px-4 py-5 md:px-8 space-y-6">
+          <div>${state.isIssueEditOpen ? renderIssueEditForm() : renderIssueDisplay(issue, canEditSelectedIssue, computed)}</div>
+          <details data-panel="request-tools:${issue.id}">
+            <summary class="cursor-pointer py-3 text-sm font-medium text-gray-600">${state.scopeAssessment ? "Product scope and tools" : "Request tools"}</summary>
+            ${renderScopeAssessmentBanner(computed)}
+            <button type="button" data-action="copy-issue-agent-prompt" class="inline-flex min-h-11 items-center gap-1.5 border border-[#e5e7eb] rounded-sm-ds px-2 py-1.5 text-xs font-bold text-[#6b7280] hover:bg-[#f3f4f6] hover:text-[#111827] transition-colors" title="${state.issueCopiedAction === "prompt" ? "Agent prompt copied" : "Copy agent prompt for this issue"}">${icon(state.issueCopiedAction === "prompt" ? "check" : "bot", 14, state.issueCopiedAction === "prompt" ? "text-[#16a34a]" : "")}Copy agent prompt</button>
+          </details>
           <div class="border-t border-[#e5e7eb] pt-8">
             <h4 class="text-xs font-bold text-[#6b7280] uppercase tracking-widest mb-6">Activity & Comments (${state.comments.length})</h4>
             <div class="space-y-6">${state.comments.length ? state.comments.map((comment) => renderComment(comment, computed)).join("") : `<p class="text-sm text-[#6b7280]">No comments yet.</p>`}</div>
           </div>
         </div>
+        ${state.isAuthenticated ? `
         <div class="reply-composer border-t border-[#e5e7eb] bg-[#f9fafb] p-4 space-y-3">
-          <textarea data-bind="commentDraft" data-draft="${escapeAttr(draft.key)}" aria-label="Comment on request #${issue.id}" rows="3" class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none" placeholder="${state.isAuthenticated ? "Type your comment..." : "Login to post a comment."}"${disabledAttr(!state.isAuthenticated || draft.sending)}>${escapeHtml(draft.body)}</textarea>
+          <textarea data-bind="commentDraft" data-draft="${escapeAttr(draft.key)}" aria-label="Comment on request #${issue.id}" rows="3" class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none" placeholder="Type your comment..."${disabledAttr(draft.sending)}>${escapeHtml(draft.body)}</textarea>
           <div class="flex items-center justify-between">
             ${
               draft.feedback
-                ? `<span class="text-[10px] font-mono ${draft.tone === "error" ? "text-[#b91c1c]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>`
+                ? `<span role="status" class="text-[10px] font-mono ${draft.tone === "error" ? "text-[#b91c1c]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>`
                 : String(issue.status || "").toLowerCase() === "closed"
                   ? `<span class="text-[10px] font-mono text-[#b45309]">This item is closed. You can still post here but I suggest creating a new request.</span>`
                   : `<span class="text-[10px] font-mono text-[#d1d5db]">Markdown supported</span>`
             }
-            <button type="button" data-action="post-comment" data-draft="${escapeAttr(draft.key)}" class="px-4 py-1.5 bg-[#111827] text-white text-xs font-bold rounded-sm-ds hover:bg-black transition-colors disabled:opacity-45 disabled:cursor-not-allowed"${disabledAttr(!state.isAuthenticated || draft.sending || !draft.body.trim())}>Post Comment</button>
+            <button type="button" data-action="post-comment" data-draft="${escapeAttr(draft.key)}" class="px-4 py-1.5 bg-[#111827] text-white text-xs font-bold rounded-sm-ds hover:bg-black transition-colors disabled:opacity-45 disabled:cursor-not-allowed"${disabledAttr(draft.sending || !draft.body.trim())}>Post Comment</button>
           </div>
-        </div>
+        </div>` : `
+        <div class="border-t p-3"><button type="button" class="secondary-action" data-action="open-auth" data-mode="signIn">Sign in to comment</button></div>`}
       </div>`;
   }
 
@@ -2140,22 +2314,50 @@
     return `<div class="rounded-sm-ds border border-[#e5e7eb] bg-white p-4 space-y-3"><div class="flex items-center justify-between gap-3"><div><p class="text-xs font-bold text-[#111827]">Private scope proposal</p><p class="text-[10px] font-mono text-[#6b7280]">Base revision ${Number(proposal.base_spec_revision || 0)}</p></div><span class="text-[10px] font-bold uppercase text-amber-700">${escapeHtml(proposal.status)}</span></div><p class="text-xs text-[#4b5563]">${escapeHtml(proposal.summary)}</p><pre class="max-h-72 overflow-auto rounded-sm-ds bg-[#0b1220] p-3 text-[10px] leading-relaxed text-[#e5e7eb] whitespace-pre-wrap"><code>${escapeHtml(proposal.diff)}</code></pre>${proposal.status === "pending" ? `<div class="flex justify-end gap-2"><button type="button" data-action="resolve-spec-proposal" data-id="${proposal.id}" data-decision="reject" class="rounded-sm-ds border border-[#e5e7eb] px-3 py-2 text-[10px] font-bold uppercase text-[#6b7280] disabled:opacity-45"${disabledAttr(state.isScopeAssessmentActionRunning)}>Reject</button><button type="button" data-action="resolve-spec-proposal" data-id="${proposal.id}" data-decision="accept" class="rounded-sm-ds bg-[#06B6D4] px-3 py-2 text-[10px] font-bold uppercase text-white disabled:opacity-45"${disabledAttr(state.isScopeAssessmentActionRunning)}>Accept & publish</button></div>` : ""}</div>`;
   }
 
-  function renderIssueDisplay(issue, canEditSelectedIssue) {
+  function renderIssueDisplay(issue, canEditSelectedIssue, computed) {
+    const project = state.projects.find((item) => item.id === issue.project_id);
     return `
+      <p class="text-xs font-semibold text-gray-600 break-words mb-1">${project ? escapeHtml(project.name) + " · " : ""}#${issue.id}</p>
       <div class="mb-4 flex items-start justify-between gap-4">
-        <h1 class="text-2xl font-bold text-[#111827]">${escapeHtml(issue.title)}</h1>
-        ${canEditSelectedIssue ? `<button type="button" data-action="edit-issue" class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-sm-ds border border-[#e5e7eb] text-[#6b7280] hover:bg-[#f3f4f6] hover:text-[#111827] disabled:opacity-45" title="Edit request" aria-label="Edit request"${disabledAttr(state.isIssueUpdating)}>${icon("pencil", 15)}</button>` : ""}
+        <h1 class="text-xl md:text-2xl min-w-0 break-words font-bold text-[#111827]">${escapeHtml(issue.title)}</h1>
+        ${canEditSelectedIssue ? `<button type="button" data-action="edit-issue" aria-label="Edit request" class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-sm-ds border border-[#e5e7eb] text-[#6b7280] hover:bg-[#f3f4f6] hover:text-[#111827] disabled:opacity-45" title="Edit request"${disabledAttr(state.isIssueUpdating)}>${icon("pencil", 15)}</button>` : ""}
       </div>
-      <div class="text-[#6b7280]">${markdownContent(issue.description, "No description provided.")}</div>`;
+      <div class="flex min-w-0 items-center gap-2 mb-2">${userAvatar(issue.author_avatar_url, issue.author_display_name || issue.author_handle || `user-${issue.author_id}`, "w-6 h-6", "bg-cyan-50 border border-cyan-100 text-[#06B6D4]", "text-[9px] font-bold")}<span class="text-xs text-[#6b7280]">Created by ${escapeHtml(issue.author_display_name || `@${issue.author_handle || `user-${issue.author_id}`}`)} • ${formatLongDate(issue.created_at)}</span></div>
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+        ${canEditSelectedIssue && (computed.isOwnerViewer || issue.status !== "declined") ? `
+          <label class="issue-property">Status
+            <select data-patch-issue="true" data-field="status"${disabledAttr(state.isIssueUpdating)}>
+              ${renderOptions(computed.isOwnerViewer ? DETAIL_STATUS_OPTIONS : DETAIL_STATUS_OPTIONS.filter((item) => item.value !== "declined"), issue.status)}
+            </select>
+          </label>` : `<span class="issue-property">Status <strong>${toReadableStatus(issue.status)}</strong></span>`}
+        ${canEditSelectedIssue ? `
+          <label class="issue-property">Priority
+            <select data-patch-issue="true" data-field="priority"${disabledAttr(state.isIssueUpdating)}>
+              ${renderOptions(PRIORITY_OPTIONS.filter((item) => item.value), String(issue.priority))}
+            </select>
+          </label>` : `<span class="issue-property">Priority <strong>${toReadablePriority(issue.priority)}</strong></span>`}
+      </div>
+      ${issue.description ? `<div class="mt-5 text-[#4b5563]">${markdownContent(issue.description)}</div>` : ""}`;
   }
 
   function renderIssueEditForm() {
+    const disabled = disabledAttr(state.isIssueUpdating);
     return `
-      <div class="space-y-4">
-        <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Title</label><input data-bind="issueTitleDraft" value="${escapeAttr(state.issueTitleDraft)}" type="text" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none disabled:bg-[#f9fafb]"${disabledAttr(state.isIssueUpdating)}></div>
-        <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Description</label><textarea data-bind="issueDescriptionDraft" rows="7" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-y disabled:bg-[#f9fafb]"${disabledAttr(state.isIssueUpdating)}>${escapeHtml(state.issueDescriptionDraft)}</textarea></div>
-        <div class="flex items-center justify-between gap-3"><span class="text-xs text-[#dc2626]">${escapeHtml(state.issueEditFeedback)}</span><div class="flex items-center gap-2"><button type="button" data-action="cancel-issue-edit" class="inline-flex h-8 w-8 items-center justify-center rounded-sm-ds border border-[#e5e7eb] text-[#6b7280] hover:bg-[#f3f4f6] disabled:opacity-45" title="Cancel edit" aria-label="Cancel edit"${disabledAttr(state.isIssueUpdating)}>${icon("x", 15)}</button><button type="button" data-action="save-issue-edit" class="inline-flex h-8 w-8 items-center justify-center rounded-sm-ds bg-[#06B6D4] text-white hover:bg-cyan-600 disabled:opacity-45" title="Save request" aria-label="Save request"${disabledAttr(state.isIssueUpdating || !state.issueTitleDraft.trim())}>${icon("save", 15)}</button></div></div>
-      </div>`;
+      <form data-form="edit-request" novalidate class="space-y-4">
+        <div class="form-field">
+          <label for="issueTitleDraft">Title</label>
+          <input id="issueTitleDraft" data-bind="issueTitleDraft" required value="${escapeAttr(state.issueTitleDraft)}"${invalidAttributes("issueTitleDraft")}${disabled}>
+          ${fieldError("issueTitleDraft", state.issueEditFeedback)}
+        </div>
+        <label class="form-field">Description (optional)
+          <textarea data-bind="issueDescriptionDraft" rows="6"${disabled}>${escapeHtml(state.issueDescriptionDraft)}</textarea>
+        </label>
+        ${state.issueEditFeedback && !state.fieldError ? `<p role="status" class="text-sm text-rose-700">${escapeHtml(state.issueEditFeedback)}</p>` : ""}
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" data-action="cancel-issue-edit" class="secondary-action"${disabled}>Cancel</button>
+          <button type="submit" class="primary-action"${disabled}>Save request</button>
+        </div>
+      </form>`;
   }
 
   function canEditComment(comment, computed) {
@@ -2175,7 +2377,7 @@
           <div class="flex items-center justify-between gap-3 mb-1"><span class="text-xs font-bold">@${escapeHtml(comment.author_handle)}</span><span class="flex items-center gap-2"><span class="text-[10px] font-mono text-[#d1d5db]">${formatRelativeDate(comment.created_at)}</span>${editableComment && !isEditingComment ? `<button type="button" data-action="edit-comment" data-id="${comment.id}" class="inline-flex h-6 w-6 items-center justify-center rounded-sm-ds text-[#9ca3af] hover:bg-[#f3f4f6] hover:text-[#111827]" title="Edit comment" aria-label="Edit comment">${icon("pencil", 13)}</button>` : ""}</span></div>
           ${
             isEditingComment
-              ? `<div class="space-y-2"><textarea data-bind="commentEditDraft" rows="4" class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm text-[#111827] focus:ring-1 focus:ring-[#06B6D4] outline-none resize-y disabled:bg-[#f9fafb]"${disabledAttr(state.isCommentEditSubmitting)}>${escapeHtml(state.commentEditDraft)}</textarea><div class="flex items-center justify-between gap-3"><span class="text-[10px] font-mono text-[#dc2626]">${escapeHtml(state.commentEditFeedback)}</span><span class="flex items-center gap-2"><button type="button" data-action="cancel-comment-edit" class="inline-flex h-7 w-7 items-center justify-center rounded-sm-ds border border-[#e5e7eb] text-[#6b7280] hover:bg-[#f3f4f6] disabled:opacity-45" title="Cancel edit" aria-label="Cancel edit"${disabledAttr(state.isCommentEditSubmitting)}>${icon("x", 14)}</button><button type="button" data-action="save-comment-edit" data-id="${comment.id}" class="inline-flex h-7 w-7 items-center justify-center rounded-sm-ds bg-[#111827] text-white hover:bg-black disabled:opacity-45" title="Save comment" aria-label="Save comment"${disabledAttr(state.isCommentEditSubmitting || !state.commentEditDraft.trim())}>${icon("save", 14)}</button></span></div></div>`
+              ? `<div class="space-y-2"><textarea data-bind="commentEditDraft" aria-label="Edit comment" rows="4" class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm text-[#111827] focus:ring-1 focus:ring-[#06B6D4] outline-none resize-y disabled:bg-[#f9fafb]"${disabledAttr(state.isCommentEditSubmitting)}>${escapeHtml(state.commentEditDraft)}</textarea><div class="flex items-center justify-between gap-3"><span class="text-[10px] font-mono text-[#dc2626]">${escapeHtml(state.commentEditFeedback)}</span><span class="flex items-center gap-2"><button type="button" data-action="cancel-comment-edit" class="inline-flex h-7 w-7 items-center justify-center rounded-sm-ds border border-[#e5e7eb] text-[#6b7280] hover:bg-[#f3f4f6] disabled:opacity-45" title="Cancel edit" aria-label="Cancel edit"${disabledAttr(state.isCommentEditSubmitting)}>${icon("x", 14)}</button><button type="button" data-action="save-comment-edit" data-id="${comment.id}" class="inline-flex h-7 w-7 items-center justify-center rounded-sm-ds bg-[#111827] text-white hover:bg-black disabled:opacity-45" title="Save comment" aria-label="Save comment"${disabledAttr(state.isCommentEditSubmitting || !state.commentEditDraft.trim())}>${icon("save", 14)}</button></span></div></div>`
               : `<div class="p-3 bg-[#f9fafb] border border-[#e5e7eb] rounded-sm-ds text-sm text-[#6b7280]">${markdownContent(comment.body)}</div>`
           }
         </div>
@@ -2256,7 +2458,7 @@
     return `
       <textarea data-bind="messageComposerBody" data-draft="${escapeAttr(draft.key)}" aria-label="Message @${escapeAttr(computed.selectedMessageHandle)}" rows="3" placeholder="Message ${escapeAttr(getMessageThreadLabelById(state.selectedMessageThreadId))}..." class="w-full bg-white border border-[#e5e7eb] rounded-sm-ds p-3 text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none"${disabledAttr(draft.sending)}>${escapeHtml(draft.body)}</textarea>
       <div class="flex items-center justify-between gap-3">
-        ${draft.feedback ? `<span class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>` : `<span class="text-xs text-[#6b7280]">To @${escapeHtml(computed.selectedMessageHandle)}</span>`}
+        ${draft.feedback ? `<span role="status" class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</span>` : `<span class="text-xs text-[#6b7280]">To @${escapeHtml(computed.selectedMessageHandle)}</span>`}
         <button type="button" data-action="send-direct-message" data-draft="${escapeAttr(draft.key)}" class="px-4 py-1.5 bg-[#06B6D4] text-white text-xs font-bold rounded-sm-ds hover:bg-cyan-600 transition-colors disabled:opacity-45"${disabledAttr(draft.sending || !draft.body.trim())}>${draft.sending ? "Sending..." : "Send"}</button>
       </div>`;
   }
@@ -2394,8 +2596,8 @@
     }
     return `
       <div class="space-y-1.5">
-        <label class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]">Project Scope</label>
-        <select data-bind="agentPromptProjectSlug" class="w-full rounded-sm-ds border border-[#e5e7eb] bg-white px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-[#06B6D4]">
+        <label class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]" for="agentPromptProjectSlug">Project Scope</label>
+        <select id="agentPromptProjectSlug" data-bind="agentPromptProjectSlug" class="w-full rounded-sm-ds border border-[#e5e7eb] bg-white px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-[#06B6D4]">
           ${computed.agentPromptProjects.map((project) => `<option value="${escapeAttr(project.slug)}"${selectedAttr(project.slug, computed.selectedAgentPromptProject?.slug || "")}>${escapeHtml(project.owner_handle)}/${escapeHtml(project.slug)} - ${escapeHtml(project.name)}</option>`).join("")}
         </select>
       </div>`;
@@ -2596,18 +2798,18 @@
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
           <div class="min-w-0 space-y-5">
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Position</label><select data-bind="embedWidgetPosition" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm bg-white outline-none focus:ring-1 focus:ring-[#06B6D4]"${disabledAttr(disabled)}><option value="right"${selectedAttr("right", state.embedWidgetPosition)}>Bottom right</option><option value="left"${selectedAttr("left", state.embedWidgetPosition)}>Bottom left</option></select></div>
-              <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Accent color</label><div class="flex gap-2"><span class="w-9 h-9 shrink-0 border border-[#e5e7eb] rounded-sm-ds" style="background:${color}"></span><input type="text" maxlength="7" data-bind="embedWidgetColor" value="${escapeAttr(state.embedWidgetColor)}" class="min-w-0 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds font-mono text-xs uppercase bg-white outline-none focus:ring-1 focus:ring-[#06B6D4]"${disabledAttr(disabled)}></div>${state.embedWidgetColor && !hasValidEmbedWidgetColor() ? `<p class="text-[10px] text-[#dc2626]">Use a six-digit hex color such as #06B6D4.</p>` : ""}</div>
+              <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="embedWidgetPosition">Position</label><select id="embedWidgetPosition" data-bind="embedWidgetPosition" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm bg-white outline-none focus:ring-1 focus:ring-[#06B6D4]"${disabledAttr(disabled)}><option value="right"${selectedAttr("right", state.embedWidgetPosition)}>Bottom right</option><option value="left"${selectedAttr("left", state.embedWidgetPosition)}>Bottom left</option></select></div>
+              <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="embedWidgetColor">Accent color</label><div class="flex gap-2"><span class="w-9 h-9 shrink-0 border border-[#e5e7eb] rounded-sm-ds" style="background:${color}"></span><input type="text" maxlength="7" id="embedWidgetColor" data-bind="embedWidgetColor" value="${escapeAttr(state.embedWidgetColor)}" class="min-w-0 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds font-mono text-xs uppercase bg-white outline-none focus:ring-1 focus:ring-[#06B6D4]"${disabledAttr(disabled)}></div>${state.embedWidgetColor && !hasValidEmbedWidgetColor() ? `<p class="text-[10px] text-[#dc2626]">Use a six-digit hex color such as #06B6D4.</p>` : ""}</div>
             </div>
             <div class="p-4 bg-[#f9fafb] border border-[#e5e7eb] rounded-md-ds space-y-3">
               <div class="flex items-center justify-between gap-3">
                 <div class="flex items-center gap-4 border-b border-[#e5e7eb] mb-1" role="tablist" aria-label="Embed widget code">
-                  <button type="button" role="tab" aria-selected="${isAgentTab ? "false" : "true"}" data-action="select-embed-widget-code-tab" data-tab="script" class="pb-2 text-[10px] font-mono font-bold uppercase tracking-wider ${isAgentTab ? "text-[#6b7280] hover:text-[#111827]" : "text-[#111827] border-b border-[#06B6D4]"}">Script</button>
-                  <button type="button" role="tab" aria-selected="${isAgentTab ? "true" : "false"}" data-action="select-embed-widget-code-tab" data-tab="agent" class="pb-2 text-[10px] font-mono font-bold uppercase tracking-wider ${isAgentTab ? "text-[#111827] border-b border-[#06B6D4]" : "text-[#6b7280] hover:text-[#111827]"}">Agent</button>
+                  <button type="button" role="tab" tabindex="${isAgentTab ? -1 : 0}" aria-controls="embed-code" aria-selected="${isAgentTab ? "false" : "true"}" data-action="select-embed-widget-code-tab" data-tab="script" class="pb-2 text-[10px] font-mono font-bold uppercase tracking-wider ${isAgentTab ? "text-[#6b7280] hover:text-[#111827]" : "text-[#111827] border-b border-[#06B6D4]"}">Script</button>
+                  <button type="button" role="tab" tabindex="${isAgentTab ? 0 : -1}" aria-controls="embed-code" aria-selected="${isAgentTab ? "true" : "false"}" data-action="select-embed-widget-code-tab" data-tab="agent" class="pb-2 text-[10px] font-mono font-bold uppercase tracking-wider ${isAgentTab ? "text-[#111827] border-b border-[#06B6D4]" : "text-[#6b7280] hover:text-[#111827]"}">Agent</button>
                 </div>
                 <button type="button" data-action="copy-embed-widget" aria-live="polite" class="text-[10px] font-mono font-bold text-[#06B6D4] uppercase hover:underline"${disabledAttr(disabled)}>${state.embedWidgetCopyFeedback || embedWidgetCopyLabel()}</button>
               </div>
-              <div role="tabpanel" aria-label="${isAgentTab ? "Agent instructions" : "Installation script"}">
+              <div role="tabpanel" id="embed-code" tabindex="0" aria-label="${isAgentTab ? "Agent instructions" : "Installation script"}">
                 <pre class="max-h-56 overflow-auto p-3 bg-white border border-[#e5e7eb] rounded-sm-ds text-[10px] leading-relaxed font-mono text-[#4b5563] whitespace-pre-wrap break-all"><code>${escapeHtml(codeValue)}</code></pre>
                 ${isAgentTab ? "" : `<p class="mt-3 text-[10px] leading-relaxed text-[#9ca3af]">Strict CSP: allow <code class="font-mono">script-src ${escapeHtml(scriptOrigin)}</code>, <code class="font-mono">style-src ${escapeHtml(scriptOrigin)}</code>, and <code class="font-mono">frame-src ${escapeHtml(window.location.origin)}</code>.</p>`}
               </div>
@@ -2622,33 +2824,38 @@
   }
 
   function renderProjectFields(computed, isNewProject) {
-    const disabled = !computed.isOwnerViewer || (isNewProject ? state.isNewProjectSubmitting : state.isProjectSaving);
-    return `
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div class="space-y-1.5">
-          <label class="block space-y-1.5"><span class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Project Name</span>
-            <input type="text" data-bind="projectNameDraft" value="${escapeAttr(state.projectNameDraft)}" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm ${computed.isOwnerViewer ? "bg-white" : "bg-[#f9fafb]"}"${disabledAttr(disabled)}>
-          </label>
-          ${!isNewProject ? `<a href="${escapeAttr(boardUrl(state.selectedProjectSlug))}" class="block break-all text-xs text-[#4b5563] hover:underline">Board · ${escapeHtml(boardUrl(state.selectedProjectSlug))}</a>` : ""}
-        </div>
-        <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Project URL</label><input type="url" data-bind="projectUrlDraft" value="${escapeAttr(state.projectUrlDraft)}" placeholder="https://example.com" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm ${computed.isOwnerViewer ? "bg-white" : "bg-[#f9fafb]"}"${disabledAttr(disabled)}></div>
-        <div class="md:col-span-2 space-y-1.5"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Tagline</label><input type="text" data-bind="projectTaglineDraft" value="${escapeAttr(state.projectTaglineDraft)}" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm ${computed.isOwnerViewer ? "bg-white" : "bg-[#f9fafb]"}"${disabledAttr(disabled)}></div>
-      </div>`;
+    const disabled = disabledAttr(!computed.isOwnerViewer || (isNewProject ? state.isNewProjectSubmitting : state.isProjectSaving));
+    return `<div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+      <div class="form-field">
+        <label for="project-name">Project name</label>
+        <input id="project-name" data-bind="projectNameDraft" maxlength="120" required value="${escapeAttr(state.projectNameDraft)}"${invalidAttributes("projectNameDraft")}${disabled}>
+        ${fieldError("projectNameDraft", state.newProjectFeedback)}
+        ${!isNewProject ? `<a href="${escapeAttr(boardUrl(state.selectedProjectSlug))}" class="break-all text-xs text-cyan-800 hover:underline">Board · ${escapeHtml(boardUrl(state.selectedProjectSlug))}</a>` : ""}
+      </div>
+      <label class="form-field">Website (optional)
+        <input type="url" data-bind="projectUrlDraft" value="${escapeAttr(state.projectUrlDraft)}" placeholder="https://example.com"${disabled}>
+      </label>
+      <label class="form-field md:col-span-2">Tagline (optional)
+        <input data-bind="projectTaglineDraft" maxlength="160" value="${escapeAttr(state.projectTaglineDraft)}"${disabled}>
+      </label>
+    </div>`;
   }
 
   function renderNewProjectView(computed) {
-    return `
-      <div class="flex-1 bg-white flex flex-col overflow-y-auto">
-        <div class="max-w-3xl mx-auto w-full px-6 md:px-8 py-10 space-y-12">
-          <div><h2 class="text-2xl font-bold text-[#111827] mb-2">New Project</h2><p class="text-sm text-[#6b7280]">Create a new project under your workspace.</p></div>
-          ${!computed.isOwnerViewer ? `<p class="text-sm text-[#6b7280]">Only the board owner can create a project.</p>` : ""}
-          <section class="space-y-6">
-            ${renderProjectFields(computed, true)}
-            ${state.newProjectFeedback ? `<p class="text-xs ${state.newProjectFeedbackTone === "error" ? "text-[#dc2626]" : state.newProjectFeedbackTone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(state.newProjectFeedback)}</p>` : ""}
-            <div class="flex justify-end gap-3"><button type="button" data-action="close-new-project" class="px-6 py-2 border border-[#e5e7eb] text-[#6b7280] text-sm font-bold rounded-sm-ds hover:bg-[#f3f4f6] transition-all">Cancel</button><button type="button" data-action="submit-new-project" class="px-6 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 shadow-sm transition-all disabled:opacity-45"${disabledAttr(!computed.isOwnerViewer || state.isNewProjectSubmitting)}>${state.isNewProjectSubmitting ? "Creating..." : "Create Project"}</button></div>
-          </section>
+    return `<main class="flex-1 bg-white overflow-y-auto" data-preserve-scroll="new-project">
+      <form data-form="new-project" class="max-w-2xl mx-auto p-5 md:p-10 space-y-6" novalidate>
+        <div class="flex items-center justify-between gap-3">
+          <h1 class="text-xl font-bold">New project</h1><span class="public-label">Public board</span>
         </div>
-      </div>`;
+        ${!computed.isOwnerViewer ? '<p>Only the board owner can create a project.</p>' : ""}
+        ${renderProjectFields(computed, true)}
+        ${state.newProjectFeedback && !state.fieldError ? `<p role="status" class="text-sm">${escapeHtml(state.newProjectFeedback)}</p>` : ""}
+        <div class="flex justify-end gap-3">
+          <button type="button" data-action="close-new-project" class="secondary-action">Cancel</button>
+          <button type="submit" class="primary-action"${disabledAttr(!computed.isOwnerViewer || state.isNewProjectSubmitting)}>${state.isNewProjectSubmitting ? "Creating…" : "Create project"}</button>
+        </div>
+      </form>
+    </main>`;
   }
 
   function renderContactModal() {
@@ -2657,21 +2864,21 @@
     }
     const draft = contactDraft();
     return `
-      <div class="fixed inset-0 bg-[#111827]/60 backdrop-blur-[2px] z-[100] flex items-center justify-center p-4" data-action="modal-backdrop" data-modal="contact">
+      <dialog data-action="modal-backdrop" data-modal="contact" aria-label="Contact project owner">
         <div class="bg-white rounded-md-ds shadow-2xl max-w-md w-full overflow-hidden">
           <div class="p-6">
             <h3 class="text-lg font-bold text-[#111827] mb-2">Message @${escapeHtml(state.ownerHandle || "owner")}</h3>
             <p class="text-sm text-[#6b7280] mb-6">Have a question or feedback? Send a direct message to the project maintainer.</p>
             ${
               !state.isAuthenticated
-                ? `<div class="space-y-3 mb-4"><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Name</label><input data-bind="contactSenderName" data-field="senderName" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderName)}" type="text" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Email</label><input data-bind="contactSenderEmail" data-field="senderEmail" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderEmail)}" type="email" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div></div>`
+                ? `<div class="space-y-3 mb-4"><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="contactSenderName">Name</label><input id="contactSenderName" data-bind="contactSenderName" autocomplete="name" data-field="senderName" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderName)}" type="text" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div><div><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="contactSenderEmail">Email</label><input id="contactSenderEmail" data-bind="contactSenderEmail" autocomplete="email" data-field="senderEmail" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} value="${escapeAttr(draft.senderEmail)}" type="email" class="mt-1 w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none"></div></div>`
                 : ""
             }
-            <div class="space-y-3"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Your Message</label><textarea data-bind="contactBody" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} rows="4" placeholder="How can we help?" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none">${escapeHtml(draft.body)}</textarea>${draft.feedback ? `<p class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</p>` : ""}</div>
+            <div class="space-y-3"><label class="text-[10px] font-mono font-bold text-[#6b7280] uppercase" for="contactBody">Your Message</label><textarea id="contactBody" data-bind="contactBody" data-draft="${escapeAttr(draft.key)}"${disabledAttr(draft.sending)} rows="4" placeholder="How can we help?" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-[#06B6D4] outline-none resize-none">${escapeHtml(draft.body)}</textarea>${draft.feedback ? `<p class="text-xs ${draft.tone === "error" ? "text-[#dc2626]" : draft.tone === "success" ? "text-[#16a34a]" : "text-[#6b7280]"}">${escapeHtml(draft.feedback)}</p>` : ""}</div>
           </div>
           <div class="bg-[#f9fafb] px-6 py-4 flex justify-end gap-3"><button type="button" data-action="close-contact" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="submit-contact" data-draft="${escapeAttr(draft.key)}" class="px-4 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all shadow-sm disabled:opacity-45"${disabledAttr(draft.sending)}>Send Message</button></div>
         </div>
-      </div>`;
+      </dialog>`;
   }
 
   function renderUpgradeModal() {
@@ -2679,13 +2886,13 @@
       return "";
     }
     return `
-      <div class="fixed inset-0 z-[110] flex items-center justify-center bg-[#111827]/60 p-4" data-action="modal-backdrop" data-modal="upgrade">
+      <dialog data-action="modal-backdrop" data-modal="upgrade" aria-label="Upgrade plan">
         <div class="w-full max-w-md overflow-hidden rounded-md-ds border border-[#e5e7eb] bg-white shadow-2xl">
           <div class="px-6 py-5 border-b border-[#e5e7eb] bg-[#f9fafb]"><h3 class="text-lg font-bold text-[#111827]">Project limit reached</h3><p class="text-sm text-[#6b7280]">You have reached your plan's project limit. Upgrade to add another project.</p></div>
-          <div class="p-6"><div class="border rounded-sm-ds border-[#e5e7eb] p-4"><p class="text-xs font-mono text-[#6b7280] uppercase tracking-wide">${PROJECT_UPGRADE_PLAN.title}</p><p class="mt-1 text-lg font-bold text-[#111827]">${PROJECT_UPGRADE_PLAN.name}</p><p class="mt-2 text-sm text-[#6b7280]">${PROJECT_UPGRADE_PLAN.description}</p></div>${state.upgradePlanFeedback ? `<p class="mt-3 text-xs text-[#dc2626]">${escapeHtml(state.upgradePlanFeedback)}</p>` : ""}</div>
+          <div class="p-6"><div class="border rounded-sm-ds border-[#e5e7eb] p-4"><p class="text-xs font-mono text-[#6b7280] uppercase tracking-wide">${PROJECT_UPGRADE_PLAN.title}</p><p class="mt-1 text-lg font-bold text-[#111827]">${PROJECT_UPGRADE_PLAN.name}</p><p class="mt-2 text-sm text-[#6b7280]">${PROJECT_UPGRADE_PLAN.description}</p></div>${state.upgradePlanFeedback ? `<p role="status" class="mt-3 text-xs text-[#dc2626]">${escapeHtml(state.upgradePlanFeedback)}</p>` : ""}</div>
           <div class="bg-[#f9fafb] px-6 py-4 flex justify-end gap-3"><button type="button" data-action="close-upgrade" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Maybe later</button><button type="button" data-action="upgrade-plan" class="px-4 py-2 bg-[#06B6D4] text-white text-sm font-bold rounded-sm-ds hover:bg-cyan-600 transition-all shadow-sm disabled:opacity-45"${disabledAttr(state.isUpgradePlanSubmitting)}>${state.isUpgradePlanSubmitting ? "Please wait..." : PROJECT_UPGRADE_PLAN.cta}</button></div>
         </div>
-      </div>`;
+      </dialog>`;
   }
 
   function renderDeleteModal(computed) {
@@ -2694,12 +2901,12 @@
       return "";
     }
     return `
-      <div class="fixed inset-0 bg-[#111827]/60 backdrop-blur-[2px] z-[100] flex items-center justify-center p-4" data-action="modal-backdrop" data-modal="delete">
+      <dialog data-action="modal-backdrop" data-modal="delete" aria-label="Delete project">
         <div class="bg-white rounded-md-ds shadow-2xl max-w-md w-full overflow-hidden">
-          <div class="p-6"><div class="w-12 h-12 bg-rose-100 rounded-full flex items-center justify-center text-[#dc2626] mb-4">${icon("alert-triangle", 24)}</div><h3 class="text-lg font-bold text-[#111827] mb-2">Are you absolutely sure?</h3><p class="text-sm text-[#6b7280] mb-6">This action cannot be undone. This will permanently delete the <span class="font-mono font-bold text-[#111827]"> ${escapeHtml(project.slug || "project")}</span> project and all associated data.</p><div class="space-y-3"><p class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Type project slug to confirm</p><input type="text" data-bind="deleteSlugConfirm" value="${escapeAttr(state.deleteSlugConfirm)}" placeholder="${escapeAttr(project.slug || "project-slug")}" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-red-500 outline-none"></div></div>
+          <div class="p-6"><div class="w-12 h-12 bg-rose-100 rounded-full flex items-center justify-center text-[#dc2626] mb-4">${icon("alert-triangle", 24)}</div><h3 class="text-lg font-bold text-[#111827] mb-2">Are you absolutely sure?</h3><p class="text-sm text-[#6b7280] mb-6">This action cannot be undone. This will permanently delete the <span class="font-mono font-bold text-[#111827]"> ${escapeHtml(project.slug || "project")}</span> project and all associated data.</p><div class="space-y-3"><p class="text-[10px] font-mono font-bold text-[#6b7280] uppercase">Type project slug to confirm</p><input type="text" id="deleteSlugConfirm" aria-label="Type project slug to confirm" data-bind="deleteSlugConfirm" value="${escapeAttr(state.deleteSlugConfirm)}" placeholder="${escapeAttr(project.slug || "project-slug")}" class="w-full px-3 py-2 border border-[#e5e7eb] rounded-sm-ds text-sm focus:ring-1 focus:ring-red-500 outline-none"></div></div>
           <div class="bg-[#f9fafb] px-6 py-4 flex justify-end gap-3"><button type="button" data-action="close-delete-modal" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="button" data-action="confirm-delete-project" class="px-4 py-2 bg-[#dc2626] text-white text-sm font-bold rounded-sm-ds hover:bg-red-700 transition-all disabled:opacity-45"${disabledAttr(!project || !computed.isOwnerViewer || state.isProjectDeleting || state.deleteSlugConfirm.trim() !== project.slug)}>${state.isProjectDeleting ? "Deleting..." : "Confirm Delete"}</button></div>
         </div>
-      </div>`;
+      </dialog>`;
   }
 
   async function refreshSession() {
@@ -2729,7 +2936,22 @@
       state.projects = [];
       return;
     }
-    const response = await fetch(`/api/owners/${encodeURIComponent(state.ownerHandle)}/projects`);
+    const owner = state.ownerHandle;
+    let response;
+    let data;
+    try {
+      response = await fetch(`/api/owners/${encodeURIComponent(owner)}/projects`);
+      if (response.ok) data = await response.json();
+    } catch {
+      response = null;
+    }
+    if (owner !== state.ownerHandle) return;
+    if (!response || (response.status !== 404 && !Array.isArray(data))) {
+      state.projectsStatus = "failed";
+      render();
+      return;
+    }
+    state.projectsStatus = "ready";
     if (response.status === 404) {
       clearProjectContent();
       state.projects = [];
@@ -2737,12 +2959,6 @@
       render();
       return;
     }
-    if (!response.ok) {
-      setStatus("Projects could not be loaded.", true);
-      render();
-      return;
-    }
-    const data = await response.json();
     const route = parseRoute();
     if (
       route.kind === "board" &&
@@ -2926,26 +3142,42 @@
     if (state.priorityFilter) {
       params.set("priority", state.priorityFilter);
     }
-    setStatus("Requests loading...");
+    state.requestsStatus = "loading";
+    state.boardCopyStatus = "";
     render();
-    const url = `/api/owners/${encodeURIComponent(state.ownerHandle)}/issues${params.toString() ? `?${params.toString()}` : ""}`;
-    const response = await fetch(url);
-    if (request !== issuesRequest || state.view !== "issues") return;
-    if (response.status === 404) {
-      state.issues = [];
-      state.isRouteNotFound = true;
+    const base = `/api/owners/${encodeURIComponent(state.ownerHandle)}/issues`;
+    const current = () => request === issuesRequest && state.view === "issues";
+    try {
+      const response = await fetch(`${base}${params.size ? `?${params}` : ""}`);
+      if (!current()) return;
+      if (response.status === 404) {
+        state.isRouteNotFound = true;
+        render();
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (!current()) return;
+      if (!Array.isArray(data)) throw new Error();
+      let hasRequests = data.length > 0;
+      // A board containing only completed requests is not a new board.
+      if (!hasRequests && (state.typeFilter || state.statusFilter || state.priorityFilter)) {
+        const probe = new URLSearchParams({ limit: "1" });
+        if (state.selectedProjectSlug) probe.set("project_slug", state.selectedProjectSlug);
+        const unfiltered = await fetch(`${base}?${probe}`);
+        if (!unfiltered.ok) throw new Error();
+        hasRequests = (await unfiltered.json()).length > 0;
+      }
+      if (!current()) return;
+      state.issues = data;
+      state.hasRequests = hasRequests;
+      state.requestsStatus = "ready";
+    } catch {
+      if (!current()) return;
+      state.requestsStatus = "failed";
       render();
       return;
     }
-    if (!response.ok) {
-      state.issues = [];
-      setStatus("Requests could not be loaded.", true);
-      render();
-      return;
-    }
-    const data = await response.json();
-    if (request !== issuesRequest || state.view !== "issues") return;
-    state.issues = Array.isArray(data) ? data : [];
     const route = parseRoute();
     const routeIssueId =
       route.kind === "board" &&
@@ -2968,7 +3200,7 @@
       state.selectedIssueId = null;
       state.isIssueDetailOpen = false;
     }
-    setStatus(`${state.issues.length} requests listed.`);
+    setStatus("");
     render();
     restoreList("requests");
   }
@@ -3176,76 +3408,65 @@
     render();
   }
 
+  let authAttempt = 0;
+  let expiryTimer;
+
   function openAuth(mode) {
+    authAttempt++;
     state.authMode = mode;
+    state.linkSentTo = "";
+    state.isAuthSubmitting = false;
     state.authFeedback = "";
     render();
   }
 
   function closeAuth() {
-    state.authMode = null;
-    state.authFeedback = "";
-    state.isAuthSubmitting = false;
-    render();
+    if (expiryTimer) window.clearInterval(expiryTimer);
+    state.planAfterAuth = "";
+    openAuth(null);
   }
 
-  async function onSignInSubmit() {
-    const identity = state.signInIdentity.trim();
-    if (!identity) {
-      state.authFeedback = "Email or handle is required.";
-      render();
-      return;
-    }
-    state.isAuthSubmitting = true;
-    state.authFeedback = "Sending sign-in link...";
-    render();
-    try {
-      await ensureCsrfCookie();
-      const route = parseRoute();
-      const useCurrentPathAsNext = route.kind === "messages";
-      const response = await fetch(authSignInEndpoint({ useCurrentPathAsNext }), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
-        body: JSON.stringify({ email_or_handle: identity }),
-      });
-      const payload = await jsonOrEmpty(response);
-      state.authFeedback = detailFromPayload(
-        payload,
-        response.ok ? "Sign-in link sent. Check your email." : "Could not send sign-in link.",
-      );
-    } catch {
-      state.authFeedback = "Could not send sign-in link. Please try again.";
-    } finally {
-      state.isAuthSubmitting = false;
-      render();
-    }
-  }
-
-  async function onSignUpSubmit() {
+  async function sendAuthLink(signUp = false) {
+    if (state.isAuthSubmitting) return;
+    const attempt = ++authAttempt;
     const email = state.signUpEmail.trim().toLowerCase();
     const handle = state.signUpHandle.trim().toLowerCase();
-    if (!email || !handle) {
-      state.authFeedback = "Email and handle are required.";
-      render();
-      return;
-    }
+    const resending = Boolean(state.linkSentTo);
+    const identity = state.linkSentTo || state.signInIdentity.trim();
+    const action = signUp ? "sign-up" : "sign-in";
     state.isAuthSubmitting = true;
-    state.authFeedback = "Sending sign-up link...";
+    state.authFeedback = "Sending link…";
     render();
     try {
       await ensureCsrfCookie();
-      const response = await fetch("/auth/sign-up", {
+      if (attempt !== authAttempt) return;
+      const response = await fetch(authEndpoint(action), {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
-        body: JSON.stringify({ email, handle, display_name: handle }),
+        body: JSON.stringify(signUp ? { email, handle, display_name: handle } : { email_or_handle: identity }),
       });
       const payload = await jsonOrEmpty(response);
-      state.authFeedback = response.ok ? detailFromPayload(payload, "Sign-up link sent. Check your email.") : detailFromPayload(payload, "Sign up failed.");
+      if (attempt !== authAttempt) return;
+      if (!response.ok) {
+        state.authFeedback = detailFromPayload(payload, "Could not send the link. Please try again.");
+        return;
+      }
+      state.linkSentTo = signUp ? email : identity;
+      state.authFeedback = resending ? "New link sent." : "";
+      state.linkExpiresAt = Date.now() + bootstrap.linkLifetimeSeconds * 1000;
+      if (expiryTimer) window.clearInterval(expiryTimer);
+      expiryTimer = window.setInterval(() => {
+        const note = root.querySelector("[data-link-expiry]");
+        if (note) note.textContent = linkExpiryText();
+        if (!note || Date.now() >= state.linkExpiresAt) window.clearInterval(expiryTimer);
+      }, 30000);
     } catch {
-      state.authFeedback = "Sign up failed. Please try again.";
+      if (attempt === authAttempt) state.authFeedback = "Could not send the link. Please try again.";
     } finally {
-      state.isAuthSubmitting = false;
-      render();
+      if (attempt === authAttempt) {
+        state.isAuthSubmitting = false;
+        render();
+      }
     }
   }
 
@@ -3303,6 +3524,9 @@
       window.history[method]({ slug: project.slug, issueId: normalizedIssueId, fromBoard: openedFromBoard }, "", nextUrl);
     }
     render();
+    if (window.matchMedia("(max-width: 1023px)").matches) {
+      root.querySelector('[data-action="back-to-request-list"]')?.focus({ preventScroll: true });
+    }
   }
 
   function closeIssueDetailAndHistory({ useBrowserBack = false } = {}) {
@@ -3323,8 +3547,10 @@
   }
 
   function setProjectSlugAndHistory(slug) {
+    setStatus("");
     state.view = "issues";
     if (slug !== state.selectedProjectSlug) state.issues = [];
+    state.fieldError = "";
     state.selectedProjectSlug = slug;
     state.selectedIssueId = null;
     state.isIssueDetailOpen = false;
@@ -3369,6 +3595,7 @@
   }
 
   function setSettingsSectionAndHistory(section, replaceHistory = false) {
+    setStatus("");
     const normalizedSection = SETTINGS_SECTIONS.has(section) ? section : "general";
     state.view = settingsSectionToView(normalizedSection);
     state.isProfileMenuOpen = false;
@@ -3440,12 +3667,13 @@
     state.projectUrlDraft = "";
     state.projectDraftProjectId = null;
     state.newProjectFeedback = "";
-    state.newProjectFeedbackTone = "";
+    state.fieldError = "";
     state.view = "newProject";
     if (window.location.pathname !== targetUrl) {
       window.history.pushState({ slug: "projects", isProjectForm: true }, "", targetUrl);
     }
     render();
+    root.querySelector('[data-bind="projectNameDraft"]')?.focus();
   }
 
   function openMessagesForContactHandle(handle) {
@@ -3466,6 +3694,8 @@
     if (!selectedIssue?.id) {
       return null;
     }
+    const field = document.activeElement?.dataset?.patchIssue ? document.activeElement.dataset.field : "";
+    const current = () => state.isIssueDetailOpen && state.selectedIssueId === selectedIssue.id;
     state.isIssueUpdating = true;
     render();
     try {
@@ -3476,7 +3706,7 @@
       });
       const responsePayload = await jsonOrEmpty(response);
       if (!response.ok) {
-        setStatus(detailFromPayload(responsePayload, "Issue update failed."), true);
+        if (current()) setStatus(detailFromPayload(responsePayload, "Issue update failed."), true);
         return null;
       }
       const updated = responsePayload;
@@ -3484,41 +3714,66 @@
       if (Object.prototype.hasOwnProperty.call(payload, "status")) {
         refreshProjects().catch(() => {});
       }
-      setStatus("Issue updated.");
+      if (current()) setStatus("Issue updated.");
       return updated;
+    } catch {
+      if (current()) setStatus("Could not confirm the update. Reload the request to check.", true);
+      return null;
     } finally {
       state.isIssueUpdating = false;
       render();
+      if (field && current() && document.activeElement === document.body) {
+        root.querySelector(`[data-patch-issue][data-field="${field}"]`)?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function loadVote(issueId, toggle = false) {
+    const request = ++voteRequest;
+    const current = () => request === voteRequest && state.loadedCommentsIssueId === issueId;
+    const url = `/api/issues/${issueId}/upvote`;
+    try {
+      const response = toggle
+        ? await fetch(`${url}/toggle`, { method: "POST", headers: privateWriteHeaders() })
+        : await fetch(url, { headers: actorHeaders(), cache: "no-store" });
+      const data = await jsonOrEmpty(response);
+      if (!current()) return;
+      if (!response.ok || data.issue_id !== issueId) throw new Error();
+      state.vote = data;
+      state.issues = state.issues.map((issue) => issue.id === issueId
+        ? { ...issue, upvotes_count: data.upvotes_count } : issue);
+      if (toggle) setStatus(data.upvoted ? "Upvoted." : "Upvote removed.");
+    } catch {
+      if (current()) {
+        state.vote = { failed: true };
+        if (toggle) setStatus("Vote unconfirmed. Check its status before trying again.", true);
+      }
+    } finally {
+      if (current()) render();
     }
   }
 
   async function handleUpvote() {
-    const selectedIssue = getComputed().selectedIssue;
     if (!state.isAuthenticated) {
-      setStatus("Login required for upvote.", true);
-      render();
+      openAuth("signIn");
       return;
     }
-    if (!selectedIssue?.id) {
-      return;
-    }
+    const issueId = state.selectedIssueId;
+    if (!issueId || state.isIssueUpdating || !state.vote) return;
+    const refocus = document.activeElement?.dataset?.action === "upvote";
+    const toggle = !state.vote.failed;
     state.isIssueUpdating = true;
+    setStatus(toggle ? "Updating vote…" : "Checking vote…");
     render();
     try {
-      const response = await fetch(`/api/issues/${selectedIssue.id}/upvote/toggle`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfTokenFromCookie() },
-      });
-      if (!response.ok) {
-        setStatus("Upvote action failed.", true);
-        return;
-      }
-      const data = await response.json();
-      state.issues = state.issues.map((issue) => (issue.id === data.issue_id ? { ...issue, upvotes_count: data.upvotes_count } : issue));
-      setStatus(data.upvoted ? "Upvoted." : "Upvote removed.");
+      await loadVote(issueId, toggle);
+      if (!toggle && state.selectedIssueId === issueId) setStatus(state.vote?.failed ? "Could not load your vote." : "");
     } finally {
       state.isIssueUpdating = false;
       render();
+      if (refocus && state.selectedIssueId === issueId && document.activeElement === document.body) {
+        root.querySelector('[data-action="upvote"]')?.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -3664,16 +3919,15 @@
       ? item.slug === state.selectedProjectSlug
       : String(item.id) === state.newIssueProjectId);
     if (!project) {
-      state.newIssueFeedback = "Choose a project.";
-      render();
+      showFieldError("newIssueProjectId", "Choose a project.");
       return;
     }
     const title = state.newIssueTitle.trim();
     if (!title) {
-      state.newIssueFeedback = "Title is required.";
-      render();
+      showFieldError("newIssueTitle", "Enter a title.");
       return;
     }
+    state.fieldError = "";
     state.isNewIssueSubmitting = true;
     state.newIssueFeedback = "Creating...";
     render();
@@ -3705,11 +3959,13 @@
       state.priorityFilter = "";
       state.searchQuery = "";
       await Promise.all([refreshIssues(), refreshProjects()]);
-      setStatus("Request created.");
       if (state.view !== "issues" || state.isIssueDetailOpen || state.isNewIssueOpen) return;
       const list = root.querySelector('[data-list="requests"]');
       if (list) list.scrollTop = 0;
       openIssueDetailAndHistory(data.id);
+      setStatus("Request created.");
+    } catch {
+      state.newIssueFeedback = "Creation unconfirmed. Check the board before trying again.";
     } finally {
       state.isNewIssueSubmitting = false;
       render();
@@ -3819,6 +4075,7 @@
   }
 
   async function handleSubmitNewProject() {
+    if (state.isNewProjectSubmitting) return;
     const computed = getComputed();
     if (!state.isAuthenticated) {
       openAuth("signIn");
@@ -3826,20 +4083,17 @@
     }
     if (!computed.isOwnerViewer) {
       state.newProjectFeedback = "Only the owner can create projects.";
-      state.newProjectFeedbackTone = "error";
       render();
       return;
     }
     const name = state.projectNameDraft.trim();
     if (!name) {
-      state.newProjectFeedback = "Project name is required.";
-      state.newProjectFeedbackTone = "error";
-      render();
+      showFieldError("projectNameDraft", "Enter a project name.");
       return;
     }
+    state.fieldError = "";
     state.isNewProjectSubmitting = true;
     state.newProjectFeedback = "Creating...";
-    state.newProjectFeedbackTone = "";
     render();
     try {
       const response = await fetch("/api/projects", {
@@ -3850,26 +4104,34 @@
       const data = await jsonOrEmpty(response);
       if (!response.ok) {
         state.newProjectFeedback = detailFromPayload(data, "Project creation failed.");
-        state.newProjectFeedbackTone = "error";
         return;
       }
       state.projectNameDraft = "";
       state.projectTaglineDraft = "";
       state.projectUrlDraft = "";
       state.newProjectFeedback = "Project created.";
-      state.newProjectFeedbackTone = "success";
       state.projects = [...state.projects, data];
       state.selectedProjectSlug = data.slug;
       const nextUrl = boardUrl(data.slug);
       if (window.location.pathname !== nextUrl) {
         window.history.pushState({ slug: data.slug }, "", nextUrl);
       }
-      await refreshProjects();
       state.view = "issues";
-      setStatus("Project created.");
+      clearProjectContent();
+      state.hasRequests = false;
+      state.requestsStatus = "ready";
+      state.projectsStatus = "ready";
+      state.boardCopyStatus = "";
+      state.statusFilter = "active";
+      state.searchQuery = state.priorityFilter = state.typeFilter = "";
+    } catch {
+      state.newProjectFeedback = "Creation unconfirmed. Check your projects before trying again.";
     } finally {
       state.isNewProjectSubmitting = false;
       render();
+      if (state.view === "issues" && document.activeElement === document.body) {
+        root.querySelector('[data-action="copy-board-link"]')?.focus();
+      }
     }
   }
 
@@ -3999,7 +4261,7 @@
         state.isRouteNotFound = false;
         window.history.replaceState({ slug: "" }, "", boardUrl(""));
         await runRouteLoads();
-        setStatus("Project archived. Restore it from Settings → Archived projects.");
+        setStatus("Project archived.");
       } else {
         state.archivedProjects = state.archivedProjects.filter((item) => item.id !== project.id);
         state.archivedProjectsFeedback = `${project.name} restored.`;
@@ -4195,6 +4457,16 @@
   }
 
   async function selectPlan(planId) {
+    if (!state.isAuthenticated) {
+      state.planAfterAuth = planId === "pro_30" ? planId : "";
+      state.isPricingOpen = false;
+      openAuth("signUp");
+      return;
+    }
+    if (planId === "free") {
+      window.location.assign(currentUserWorkspaceUrl());
+      return;
+    }
     state.pricingFeedback = "";
     state.isPricingSubmitting = true;
     render();
@@ -4245,6 +4517,22 @@
       return;
     }
     state[bind] = target.type === "checkbox" ? target.checked : target.value;
+    if (state.fieldError === bind && String(target.value).trim()) {
+      state.fieldError = "";
+      if (bind === "projectNameDraft") state.newProjectFeedback = "";
+      else if (bind === "issueTitleDraft") state.issueEditFeedback = "";
+      else state.newIssueFeedback = "";
+      target.removeAttribute?.("aria-invalid");
+      target.removeAttribute?.("aria-describedby");
+      root.querySelector(`#${bind}-error`)?.remove?.();
+    }
+    if (["newIssueTitle", "newIssueDescription", "newIssueProjectId", "newIssueType", "newIssuePriority",
+         "projectNameDraft", "projectUrlDraft", "projectTaglineDraft", "issueTitleDraft", "issueDescriptionDraft"].includes(bind)) return;
+    if (["signInIdentity", "signUpEmail", "signUpHandle"].includes(bind)) {
+      state.authFeedback = "";
+      target.form?.querySelector('[role="status"]')?.remove();
+      return;
+    }
     if (["typeFilter", "statusFilter", "priorityFilter"].includes(bind)) {
       closeIssueDetailAndHistory();
       refreshIssues().catch(() => {
@@ -4283,10 +4571,16 @@
       return;
     }
     event.preventDefault();
-    if (form.dataset.form === "sign-in") {
-      onSignInSubmit();
+    if (form.dataset.form === "new-project") {
+      handleSubmitNewProject();
+    } else if (form.dataset.form === "new-request") {
+      handleSubmitNewIssue();
+    } else if (form.dataset.form === "edit-request") {
+      if (!state.isIssueUpdating) handleAction("save-issue-edit");
+    } else if (form.dataset.form === "sign-in") {
+      sendAuthLink();
     } else if (form.dataset.form === "sign-up") {
-      onSignUpSubmit();
+      sendAuthLink(true);
     }
   });
 
@@ -4307,7 +4601,46 @@
     handleAction(action, actionElement);
   });
 
+  root.addEventListener("cancel", (event) => {
+    if (!event.target.matches("dialog[data-modal]")) return;
+    event.preventDefault();
+    closeModal(event.target.dataset.modal);
+  }, true);
+
   root.addEventListener("keydown", (event) => {
+    const dialog = event.target.closest("dialog");
+    if (dialog && event.key === "Tab") {
+      const stops = [...dialog.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex]")].filter(
+        (element) => element.tabIndex >= 0 && element.getClientRects().length,
+      );
+      const first = stops[0];
+      const last = stops.at(-1);
+      if (event.target === (event.shiftKey ? first : last) || event.target === dialog) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+      return;
+    }
+    if (event.key === "Escape" && state.isProfileMenuOpen && !dialog) {
+      state.isProfileMenuOpen = false;
+      render();
+      root.querySelector('[data-action="toggle-profile"]')?.focus();
+      return;
+    }
+    const disclosure = event.target.closest("details[open][data-panel]");
+    if (event.key === "Escape" && disclosure) {
+      disclosure.open = false;
+      disclosure.querySelector("summary").focus();
+      return;
+    }
+    const embedTab = event.target.closest('[data-action="select-embed-widget-code-tab"]');
+    if (embedTab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const tabs = embedTab.closest('[role="tablist"]').querySelectorAll('[role="tab"]');
+      const index = event.key === "Home" ? 0 : event.key === "End" ? 1 : Number(embedTab === tabs[0]);
+      tabs[index].click();
+      return;
+    }
     const tab = event.target.closest('[data-action="select-project-settings-tab"]');
     if (!tab || !["ArrowLeft", "ArrowRight", "Home", "End", " "].includes(event.key)) {
       return;
@@ -4334,7 +4667,7 @@
     }
   });
 
-  function handleRouteChange() {
+  async function handleRouteChange() {
     const route = parseRoute();
     if (route.isProjectSettingsRoute && state.view === "projectSettings" &&
         route.ownerHandle === state.ownerHandle && route.projectSlug === state.selectedProjectSlug) {
@@ -4346,10 +4679,12 @@
     }
     applyRouteToState();
     render();
-    runRouteLoads().catch(() => {
+    try {
+      await runRouteLoads();
+    } catch {
       setStatus("Workspace could not be loaded.", true);
       render();
-    });
+    }
   }
 
   window.addEventListener("popstate", handleRouteChange);
@@ -4364,6 +4699,9 @@
     switch (action) {
       case "open-auth":
         openAuth(element.dataset.mode || "signIn");
+        break;
+      case "resend-link":
+        sendAuthLink();
         break;
       case "close-auth":
         closeAuth();
@@ -4464,21 +4802,35 @@
           closeIssueDetailAndHistory();
           state.newIssueProjectId = state.projects.length === 1 ? String(state.projects[0].id) : "";
           state.newIssueFeedback = "";
+          state.fieldError = "";
           state.isNewIssueOpen = true;
         }
         render();
+        root.querySelector("#request-project:invalid, #request-title")?.focus();
         break;
       case "close-new-issue":
+        state.fieldError = "";
         state.isNewIssueOpen = false;
         state.isIssueDetailOpen = false;
         render();
+        root.querySelector('[data-action="open-new-issue"]')?.focus();
         break;
-      case "submit-new-issue":
-        handleSubmitNewIssue();
+      case "copy-board-link": {
+        const path = boardUrl(element.dataset.slug);
+        copyToClipboard(new URL(path, window.location.origin).href).then((copied) => {
+          if (state.view !== "issues" || !state.projects.some((item) => item.slug === element.dataset.slug)) return;
+          state.boardCopyStatus = copied ? "Board link copied." : "Copy the board address above.";
+          render();
+        });
         break;
+      }
+      case "retry-board":
+        handleRouteChange();
+        break;
+      case "clear-filters":
       case "reset-filters":
         state.typeFilter = "";
-        state.statusFilter = "active";
+        state.statusFilter = action === "clear-filters" ? "" : "active";
         state.priorityFilter = "";
         state.searchQuery = "";
         closeIssueDetailAndHistory();
@@ -4492,8 +4844,10 @@
           state.issueTitleDraft = computed.selectedIssue.title || "";
           state.issueDescriptionDraft = computed.selectedIssue.description || "";
           state.issueEditFeedback = "";
+          state.fieldError = "";
           state.isIssueEditOpen = true;
           render();
+          root.querySelector("#issueTitleDraft")?.focus();
         }
         break;
       case "cancel-issue-edit":
@@ -4501,18 +4855,21 @@
         state.issueDescriptionDraft = computed.selectedIssue?.description || "";
         state.issueEditFeedback = "";
         state.isIssueEditOpen = false;
+        state.fieldError = "";
         render();
+        root.querySelector('[data-action="edit-issue"]')?.focus();
         break;
       case "save-issue-edit":
         if (!state.issueTitleDraft.trim()) {
-          state.issueEditFeedback = "Title is required.";
-          render();
+          showFieldError("issueTitleDraft", "Enter a title.");
           return;
         }
         handleIssuePatch({ title: state.issueTitleDraft.trim(), description: state.issueDescriptionDraft.trim() }).then((updated) => {
+          if (!state.isIssueEditOpen || state.selectedIssueId !== computed.selectedIssue?.id) return;
           if (updated) {
             state.isIssueEditOpen = false;
             render();
+            root.querySelector('[data-action="edit-issue"]')?.focus({ preventScroll: true });
           } else {
             state.issueEditFeedback = "Request could not be updated.";
             render();
@@ -4632,6 +4989,7 @@
           embedWidgetCopyFeedbackTimeoutId = null;
         }
         render();
+        root.querySelector('[data-action="select-embed-widget-code-tab"][aria-selected="true"]')?.focus({ preventScroll: true });
         break;
       case "copy-embed-widget":
         if (computed.selectedProject && computed.isOwnerViewer) {
@@ -4653,17 +5011,18 @@
         }
         break;
       case "close-new-project":
+        state.fieldError = "";
         state.isNewProjectSubmitting = false;
         state.newProjectFeedback = "";
-        state.newProjectFeedbackTone = "";
         state.view = "issues";
         if (window.location.pathname !== boardUrl("")) {
           window.history.pushState({ slug: "" }, "", boardUrl(""));
         }
-        render();
-        break;
-      case "submit-new-project":
-        handleSubmitNewProject();
+        handleRouteChange().then(() => {
+          if (state.view !== "issues" || document.activeElement !== document.body) return;
+          const actions = root.querySelectorAll('[data-action="open-project-form"]');
+          [...actions].find((item) => item.getClientRects().length)?.focus();
+        });
         break;
       case "save-project":
         handleSaveProjectSettings();
@@ -4751,6 +5110,13 @@
         await refreshInteractedProjects();
       }
       if (!state.isRouteNotFound && state.view === "issues") {
+        if (state.projectsStatus === "failed") return;
+        if (!state.projects.length) {
+          state.hasRequests = false;
+          state.requestsStatus = "ready";
+          render();
+          return;
+        }
         await refreshIssues();
       } else if (!state.isRouteNotFound && state.view === "productSpec") {
         await refreshProjectSpec();
@@ -4803,6 +5169,11 @@
     }
     if (state.isAuthenticated && isLandingRoute()) {
       state.authMode = null;
+      if (new URLSearchParams(window.location.search).get("plan") === "pro_30") {
+        state.selectedPlanId = "pro_30";
+        state.isPricingOpen = true;
+        window.history.replaceState(null, "", "/");
+      }
     }
     render();
     await runRouteLoads();

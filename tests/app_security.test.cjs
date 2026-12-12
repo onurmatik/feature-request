@@ -14,8 +14,10 @@ function app(path, fetch) {
     toggleAttribute(name, value) { this[name] = value; },
   };
   const window = {
-    __FR_BOOTSTRAP__: { isAuthenticated: true, currentUserHandle: "viewer", user_id: 42 },
+    __FR_BOOTSTRAP__: { isAuthenticated: true, currentUserHandle: "viewer", user_id: 42, linkLifetimeSeconds: 1800 },
     addEventListener() {},
+    setInterval: () => 1,
+    clearInterval() {},
     location: new URL(path, "https://example.test"),
     matchMedia: () => ({ matches: false }),
     confirm: () => false,
@@ -51,7 +53,7 @@ function app(path, fetch) {
       handleSendDirectMessage, refreshComments, refreshApiTokens, changeToken,
       handleCopyAgentPromptFromSettings, handleCopyProjectAgentPrompt, removeLegacyAgentSecrets,
       applyRouteToState, handleAction, refreshIssues, absoluteIssueDetailUrl, handleSubmitNewIssue,
-      refreshMessages, buildIssueAgentPromptText,
+      refreshMessages, buildIssueAgentPromptText, sendAuthLink, selectPlan, handleUpvote,
     };`), { window, document, navigator, fetch, URL, URLSearchParams });
   return { ...api, root, window, copied };
 }
@@ -65,9 +67,78 @@ const projects = [
   { id: 2, name: "Orbit & co", slug: "orbit", owner_handle: "mira" },
 ];
 const issues = [
-  { id: 14, title: "Export 14", project_id: 1, status: "open" },
-  { id: 15, title: "Export 15", project_id: 2, status: "open" },
+  { id: 14, title: "Export 14", project_id: 1, issue_type: "feature", status: "open" },
+  { id: 15, title: "Export 15", project_id: 2, issue_type: "feature", status: "open" },
 ];
+
+test("guest pricing waits for email verification and never starts checkout", async () => {
+  for (const plan of ["free", "pro_30"]) {
+    const calls = [];
+    const ui = app("/", async url => { calls.push(url); return response({}); });
+    Object.assign(ui.state, { isAuthenticated: false, currentUserHandle: "", isPricingOpen: true });
+    await ui.selectPlan(plan);
+    assert.equal(ui.state.isPricingOpen, false);
+    assert.equal(ui.state.authMode, "signUp");
+    assert.deepEqual(calls, []);
+    ui.state.signUpEmail = "reader@example.test";
+    ui.state.signUpHandle = "reader";
+    await ui.sendAuthLink(true);
+    const next = plan === "free" ? "" : "?next=" + encodeURIComponent("/?plan=pro_30");
+    assert.deepEqual(calls, ["/auth/me", "/auth/sign-up" + next]);
+    assert.match(ui.root.innerHTML, /Check your inbox/);
+    assert.match(ui.root.innerHTML, /Expires in 30 minutes/);
+    assert.match(ui.root.innerHTML, /Resend link/);
+    assert.equal(ui.state.isAuthenticated, false);
+  }
+});
+
+test("a guest vote retains the request URL without submitting a vote", async () => {
+  const calls = [];
+  const path = "/mira/tempo/issues/14/";
+  const ui = app(path, async url => { calls.push(url); return response({}); });
+  Object.assign(ui.state, { isAuthenticated: false, currentUserHandle: "", signInIdentity: "reader" });
+  await ui.handleUpvote();
+  assert.equal(ui.state.authMode, "signIn");
+  await ui.sendAuthLink();
+  assert.deepEqual(calls, ["/auth/me", "/auth/sign-in?next=" + encodeURIComponent(path)]);
+});
+
+test("first board, empty board and a board with only filtered requests have distinct actions", async () => {
+  let existing = false;
+  const ui = app("/viewer/", async url => response(existing && url.includes("limit=1") ? [issues[0]] : []));
+  ui.state.projectsStatus = "ready";
+  ui.render();
+  assert.equal(ui.root.innerHTML.match(/data-action="open-project-form"/g)?.length, 1);
+  assert.match(ui.root.innerHTML, /Create your first board/);
+  assert.doesNotMatch(ui.root.innerHTML, /data-action="open-new-issue"|data-bind="statusFilter"/);
+  ui.state.projects = [{ ...projects[0], owner_handle: "viewer" }];
+  await ui.refreshIssues();
+  assert.match(ui.root.innerHTML, /Copy board link/);
+  assert.match(ui.root.innerHTML, /Install widget/);
+  assert.doesNotMatch(ui.root.innerHTML, /Clear filters/);
+  existing = true;
+  await ui.refreshIssues();
+  assert.match(ui.root.innerHTML, /Clear filters/);
+  assert.doesNotMatch(ui.root.innerHTML, /Copy board link/);
+});
+
+test("one form connects the invalid request title to the error until it is corrected", async () => {
+  const ui = app("/mira/tempo/", async () => response([]));
+  ui.state.projects = projects;
+  ui.handleAction("open-new-issue");
+  await ui.handleSubmitNewIssue();
+  assert.equal(ui.root.innerHTML.match(/id="request-title"/g)?.length, 1);
+  assert.match(ui.root.innerHTML, /New request · Tempo/);
+  assert.match(ui.root.innerHTML, /aria-invalid="true" aria-describedby="newIssueTitle-error"/);
+  assert.match(ui.root.innerHTML, /role="alert" id="newIssueTitle-error"/);
+  const target = { dataset: { bind: "newIssueTitle" }, value: "   " };
+  ui.handleInput({ target });
+  assert.equal(ui.state.fieldError, "newIssueTitle");
+  target.value = "Export request";
+  ui.handleInput({ target });
+  ui.render();
+  assert.doesNotMatch(ui.root.innerHTML, /newIssueTitle-error|Enter a title/);
+});
 
 test("All Projects links use each request's project and Back restores the latest row and filters", async () => {
   const ui = app("/mira/", async url => response(url.startsWith("/api/owners/mira/issues") ? issues : []));

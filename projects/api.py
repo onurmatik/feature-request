@@ -18,8 +18,10 @@ from django.core.validators import URLValidator
 from django.db import transaction
 from django.db.models import Count, F, Max, Q
 from django.db.models.functions import Coalesce
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.cache import add_never_cache_headers
 from ninja import Router, Schema
 from ninja.errors import HttpError
 from openai import OpenAI
@@ -2172,6 +2174,20 @@ def unlink_issue_delivery_artifact(request, issue_id: int, artifact_id: int):
         )
         unlink_delivery_resource(issue=issue, artifact=artifact, actor=user)
     return 204, None
+
+
+@router.get("/issues/{issue_id}/upvote", response=UpvoteToggleOut)
+def get_issue_upvote(request, issue_id: int, response: HttpResponse):
+    user = _require_auth_user(request)
+    add_never_cache_headers(response)
+    issue = get_object_or_404(
+        Issue.objects.filter(project__archived_at__isnull=True).annotate(
+            total=Count("upvotes"),
+            own_votes=Count("upvotes", filter=Q(upvotes__user=user)),
+        ),
+        pk=issue_id,
+    )
+    return {"issue_id": issue.id, "upvoted": bool(issue.own_votes), "upvotes_count": issue.total}
 
 
 @router.post("/issues/{issue_id}/upvote/toggle", response=UpvoteToggleOut)

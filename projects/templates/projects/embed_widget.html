@@ -29,7 +29,7 @@
           {% endif %}
           <span class="fr-project__copy">
             <strong>{{ project.name }}</strong>
-            <small>Send product feedback</small>
+            <small>Public feedback</small>
           </span>
         </div>
         <button class="fr-icon-button" type="button" data-fr-close aria-label="Close feedback panel">
@@ -54,6 +54,7 @@
               required
             ></textarea>
           </label>
+          <p id="fr-feedback-note" class="fr-form__note" aria-live="polite">At least 20 characters. Posted publicly.</p>
 
           {% if not preview and turnstile_sitekey %}
             <div
@@ -71,14 +72,13 @@
           <button class="fr-submit" type="submit" {% if preview or not turnstile_sitekey %}disabled{% endif %}>
             Send feedback
           </button>
-          <p id="fr-feedback-note" class="fr-form__note">Your feedback will be posted publicly.</p>
         </form>
 
         <div class="fr-success" data-fr-success hidden>
           <span class="fr-success__icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m20 6-11 11-5-5"/></svg>
           </span>
-          <h1>Feedback posted</h1>
+          <h1 tabindex="-1">Feedback posted</h1>
           <p>Thanks for helping make this product better.</p>
           <a class="fr-success__link" data-fr-issue-link target="_blank" rel="noopener noreferrer">View request</a>
         </div>

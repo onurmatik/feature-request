@@ -41,9 +41,13 @@ def _safe_accent(value):
 
 
 def _accent_contrast(accent):
-    red, green, blue = (int(accent[index : index + 2], 16) for index in (1, 3, 5))
-    luminance = (red * 299 + green * 587 + blue * 114) / 1000
-    return "#111827" if luminance > 160 else "#FFFFFF"
+    def linear_channel(index):
+        value = int(accent[index : index + 2], 16) / 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    red, green, blue = (linear_channel(index) for index in (1, 3, 5))
+    luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    return "#000000" if (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) else "#FFFFFF"
 
 
 def _embed_csp_response(response):
@@ -107,6 +111,7 @@ def frontend_app(request, spa_path=""):
         return HttpResponseNotFound("Not found.")
 
     bootstrap = _frontend_session_payload(request.user)
+    bootstrap["linkLifetimeSeconds"] = settings.SESAME_MAX_AGE
     return render(
         request,
         "projects/app.html",

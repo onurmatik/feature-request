@@ -50,9 +50,143 @@
   height: 100dvh;
 }
 
-.mobile-issue-pane {
-  display: flex;
-  min-height: 0;
+/* Keep the bright cyan for decoration. Controls use a darker brand shade. */
+#app :is(a, button)[class~="bg-[#06B6D4]"],
+.primary-action {
+  background-color: #0e7490;
+  color: #fff;
+}
+
+#app :is(a, button)[class~="bg-[#06B6D4]"]:hover,
+.primary-action:hover {
+  background-color: #155e75;
+}
+
+#app :is([class~="text-[#6b7280]"], [class~="text-[#9ca3af]"], [class~="text-[#d1d5db]"], .text-gray-500) {
+  color: #4b5563;
+}
+
+#app [class~="text-[#06B6D4]"] { color: #0e7490; }
+#app [class~="text-[#16a34a]"] { color: #166534; }
+#app [class~="text-[#f59e0b]"] { color: #92400e; }
+#app [class~="text-[#dc2626]"] { color: #b91c1c; }
+#app [class~="bg-[#111827]"] [class~="text-[#9ca3af]"] { color: #d1d5db; }
+
+#app :focus-visible {
+  outline: 3px solid #0e7490;
+  outline-offset: 2px;
+  scroll-margin: 6px;
+}
+
+#app .issue-list-item:focus-visible,
+#app [data-list] button:focus-visible {
+  outline-offset: -3px;
+}
+
+#app input::placeholder,
+#app textarea::placeholder {
+  color: #596575;
+  opacity: 1;
+}
+
+#app :is(input:not([type="checkbox"]), select, textarea) {
+  border-color: #808b99;
+  min-width: 0;
+}
+
+#app [aria-invalid="true"] {
+  border-color: #b91c1c;
+}
+
+body:has(dialog[open]) { overflow: hidden; }
+
+#app dialog {
+  margin: auto;
+  width: min(28rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  color: #111827;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  box-shadow: 0 16px 48px rgb(17 24 39 / 16%);
+  overscroll-behavior: contain;
+}
+
+#app dialog[data-modal="pricing"] { width: min(36rem, calc(100% - 2rem)); }
+#app dialog::backdrop { background: rgb(17 24 39 / 58%); }
+#app dialog [data-action="select-plan"][aria-pressed="true"] { border-color: #0e7490; }
+#app dialog button { min-height: 44px; }
+
+.primary-action, .secondary-action {
+  @apply inline-flex items-center justify-center min-h-11 gap-2 px-4 text-sm font-semibold;
+  border-radius: 6px;
+}
+
+.secondary-action {
+  background: white;
+  color: #1f2937;
+  border: 1px solid #808b99;
+}
+
+.secondary-action:hover, .secondary-action[aria-pressed="true"] {
+  color: #155e75;
+  background: #ecfeff;
+  border-color: #0e7490;
+}
+
+.primary-action:disabled, .secondary-action:disabled { opacity: .65; }
+
+.form-field {
+  @apply flex flex-col gap-1.5 text-sm font-semibold min-w-0;
+}
+
+.form-field :is(input, select, textarea),
+.request-tools select {
+  @apply w-full min-h-11 bg-white border rounded-md px-3 py-2 text-sm font-normal;
+}
+
+.request-tools select {
+  font-size: 12px;
+  padding-inline: 5px;
+}
+
+.public-label {
+  @apply rounded-md bg-cyan-50 px-2 py-1 text-xs font-semibold text-cyan-800;
+}
+
+.board-start {
+  @apply flex flex-col flex-1 min-w-0 overflow-y-auto bg-white;
+}
+
+.start-content {
+  @apply flex flex-col items-center gap-4 m-auto text-center w-full max-w-md px-5 py-8;
+  overflow-wrap: anywhere;
+}
+
+.start-content h1 { @apply text-2xl font-bold tracking-tight; }
+.start-content p { @apply text-sm text-gray-600; }
+
+.issue-property {
+  @apply inline-flex items-center gap-1.5 text-xs text-gray-600;
+}
+
+.issue-property select,
+.issue-property strong {
+  @apply text-xs font-semibold text-gray-900;
+}
+
+.issue-property select { @apply rounded-md border bg-white px-2 min-h-9; }
+
+#app :is([data-action="reset-filters"], [data-action="open-project-form"], [data-action="open-sidebar-contact"]) {
+  min-height: 44px;
+  min-width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#app [data-action="open-project-form"].md\:hidden {
+  display: none;
 }
 
 /* The loader may append its host after the first route has rendered. */
@@ -89,8 +223,15 @@
   padding-right: 2px;
 }
 
+.request-tools .mobile-project-picker summary {
+  margin-right: 8rem;
+}
+
+.mobile-project-picker summary::-webkit-details-marker { display: none; }
+.mobile-project-picker[open] summary svg { transform: rotate(180deg); }
+
 @media (max-width: 1023px) {
-  #app:has(.issue-list-shell) ~ [data-feature-request-widget] {
+  #app:has(.issue-list-shell, .board-start, [data-action="landing-create-board"]) ~ [data-feature-request-widget] {
     display: none;
   }
 
@@ -112,8 +253,19 @@
   }
 }
 
-@media (min-width: 1024px) {
-  .mobile-issue-pane {
-    display: none;
+@media (max-width: 767px) {
+  #app [data-action="open-project-form"].md\:hidden { display: inline-flex; }
+  #app [data-action="toggle-profile"] > span:first-child { display: none; }
+  #app :is(input:not([type="checkbox"]), textarea) { font-size: 16px; }
+  .request-tools { max-height: 68dvh; overflow-y: auto; padding: 10px 14px; }
+  .request-actions { max-height: 38dvh; overflow-y: auto; }
+  .request-actions :is(button, select) { min-height: 40px; }
+  #app .issue-property select { min-height: 40px; }
+  #app [data-action="open-auth"] { white-space: nowrap; }
+  #app .app-viewport > header { padding-inline: 10px; }
+  #app .app-viewport > header a[href] > span { font-size: 14px; }
+  #app .app-viewport > header [data-action="open-auth"] { padding-inline: 6px; }
+  #app [data-action="submit-pricing"] {
+    padding-inline: 12px;
   }
 }

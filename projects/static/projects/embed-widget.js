@@ -19,10 +19,12 @@
   }
 
   function contrast(color) {
-    const values = [1, 3, 5].map((index) => parseInt(color.slice(index, index + 2), 16));
-    return (values[0] * 299 + values[1] * 587 + values[2] * 114) / 1000 > 160
-      ? "#111827"
-      : "#ffffff";
+    const [red, green, blue] = [1, 3, 5].map((index) => {
+      const value = parseInt(color.slice(index, index + 2), 16) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+    return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000000" : "#ffffff";
   }
 
   function init(script) {

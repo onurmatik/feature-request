@@ -9,7 +9,8 @@
   const issueLink = success?.querySelector("[data-fr-issue-link]");
   const submitButton = form?.querySelector('button[type="submit"]');
   const preview = panel.dataset.preview === "true";
-  const minimumFeedbackLength = 20;
+  const minimumFeedbackLength = feedbackField.minLength;
+  const hint = panel.querySelector("#fr-feedback-note");
 
   function submissionId() {
     if (window.crypto?.randomUUID) return window.crypto.randomUUID();
@@ -47,12 +48,21 @@
     }
   });
 
-  feedbackField?.addEventListener("input", () => feedbackField.setCustomValidity(""));
+  feedbackField.addEventListener("input", () => {
+    const length = feedbackField.value.trim().length;
+    const remaining = minimumFeedbackLength - length;
+    feedbackField.setCustomValidity("");
+    feedbackField.removeAttribute("aria-invalid");
+    hint.textContent = length === 0 ? `At least ${minimumFeedbackLength} characters. Posted publicly.`
+      : remaining > 0 ? `${remaining} more character${remaining === 1 ? "" : "s"} needed. Posted publicly.`
+        : "Your feedback will be posted publicly.";
+  });
 
   form?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const normalizedFeedback = String(feedbackField?.value || "").trim();
     if (normalizedFeedback.length < minimumFeedbackLength) {
+      feedbackField.setAttribute("aria-invalid", "true");
       feedbackField?.setCustomValidity(
         `Feedback must be at least ${minimumFeedbackLength} characters.`
       );
@@ -102,6 +112,7 @@
       issueLink.href = payload.issue_url;
       form.hidden = true;
       success.hidden = false;
+      success.querySelector("h1")?.focus();
       message("submitted");
     } catch {
       feedback.textContent = "The request could not be sent. Please try again.";

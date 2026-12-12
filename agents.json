@@ -789,6 +789,13 @@
       "description": "Remove a stored delivery evidence link."
     },
     {
+      "name": "get_issue_upvote",
+      "method": "GET",
+      "path": "/api/issues/{issue_id}/upvote",
+      "auth": "session_or_token",
+      "description": "Read the signed-in user's vote and the public vote count for a request."
+    },
+    {
       "name": "toggle_issue_upvote",
       "method": "POST",
       "path": "/api/issues/{issue_id}/upvote/toggle",

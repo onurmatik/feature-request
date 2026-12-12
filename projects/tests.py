@@ -462,6 +462,23 @@ class IssueApiTest(TestCase):
             "Owner clarified the request.",
         )
 
+    def test_upvote_state_is_private_and_reading_it_never_toggles_the_vote(self):
+        path = f"/api/issues/{self.issue.id}/upvote"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.client.force_login(self.other_user)
+        self.assertFalse(self.client.get(path).json()["upvoted"])
+        result = self.client.post(f"{path}/toggle").json()
+        for _ in range(2):
+            response = self.client.get(path)
+            self.assertEqual(response.json(), result)
+            self.assertIn("no-store", response["Cache-Control"])
+        self.client.force_login(self.owner)
+        self.assertFalse(self.client.get(path).json()["upvoted"])
+        self.assertEqual(self.client.get(path).json()["upvotes_count"], result["upvotes_count"])
+        self.issue.project.archived_at = timezone.now()
+        self.issue.project.save(update_fields=["archived_at"])
+        self.assertEqual(self.client.get(path).status_code, 404)
+
     def test_toggle_upvote(self):
         self.client.force_login(self.other_user)
         first = self.client.post(f"/api/issues/{self.issue.id}/upvote/toggle")
@@ -1143,6 +1160,10 @@ class EmbedWidgetTest(TestCase):
         self.assertNotContains(response, 'name="email"')
         self.assertNotContains(response, 'name="title"')
         self.assertContains(response, "--fr-accent: #FF00AA")
+        self.assertContains(response, "--fr-accent-contrast: #000000")
+        self.assertContains(response, "Public feedback")
+        self.assertContains(response, "At least 20 characters.")
+        self.assertContains(response, 'aria-describedby="fr-feedback-note fr-feedback-status"')
 
     def test_embed_route_returns_404_for_unknown_project(self):
         response = self.client.get("/embed/nobody/missing/")
