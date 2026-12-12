@@ -1,9 +1,12 @@
 import json
 from unittest.mock import patch
 
-from django.contrib.auth import get_user_model
+from botocore.exceptions import ClientError
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core import mail
 from django.test import TestCase
+from sesame.utils import get_query_string
 
 from .models import ApiToken
 
@@ -36,11 +39,8 @@ class SessionApiTest(TestCase):
         self.assertEqual(payload["user_id"], self.user.id)
 
     def test_authenticated_session_expires_after_10_years(self):
-        response = self.client.post(
-            "/auth/sign-in",
-            data=json.dumps({"email_or_handle": self.user.handle}),
-            content_type="application/json",
-        )
+        response = self.client.get(f"/auth/magic-link{get_query_string(self.user)}")
+        self.assertEqual(response.status_code, 302)
 
         session_cookie = response.cookies[settings.SESSION_COOKIE_NAME]
         self.assertEqual(int(session_cookie["max-age"]), 60 * 60 * 24 * 365 * 10)
@@ -176,32 +176,47 @@ class AuthEntryApiTest(TestCase):
             self.assertEqual(response.status_code, 400)
             self.assertIn("reserved", response.json().get("detail", "").lower())
 
-    def test_sign_in_accepts_email_or_handle(self):
-        by_email = self.client.post(
-            "/auth/sign-in",
-            data=json.dumps({"email_or_handle": self.user.email}),
+    def _request_sign_in(self, identity, *, path="/auth/sign-in"):
+        return self.client.post(
+            path,
+            data={"email_or_handle": identity},
             content_type="application/json",
         )
-        self.assertEqual(by_email.status_code, 200)
-        self.assertEqual(by_email.json()["detail"], "Sign-in link sent. Check your email.")
 
-        self.client.post("/auth/logout")
+    def test_sign_in_by_email_or_handle_only_sends_a_link(self):
+        for identity in (self.user.email, self.user.handle.upper()):
+            with self.subTest(identity=identity):
+                mail.outbox.clear()
+                response = self._request_sign_in(identity)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"detail": "Sign-in link sent. Check your email."})
+                self.assertNotIn(settings.SESSION_COOKIE_NAME, response.cookies)
+                self.assertFalse(self.client.get("/auth/me").json()["is_authenticated"])
+                self.assertEqual(len(mail.outbox), 1)
+                self.assertEqual(mail.outbox[0].to, [self.user.email])
+                self.assertTrue("/auth/magic-link?" in mail.outbox[0].body)
 
-        by_handle = self.client.post(
-            "/auth/sign-in",
-            data=json.dumps({"email_or_handle": self.user.handle}),
-            content_type="application/json",
-        )
-        self.assertEqual(by_handle.status_code, 200)
-        self.assertEqual(by_handle.json()["current_user_handle"], self.user.handle)
+    def test_handle_sign_in_link_authenticates_once_and_preserves_next(self):
+        self._request_sign_in(self.user.handle, path="/auth/sign-in?next=/messages/")
+        self.assertEqual(len(mail.outbox), 1)
+        link = next(line for line in mail.outbox[0].body.splitlines() if "/auth/magic-link?" in line)
+        self.assertRedirects(self.client.get(link), "/messages/", fetch_redirect_response=False)
+        self.assertEqual(self.client.get("/auth/me").json()["user_id"], self.user.pk)
+
+        self.client.logout()
+        self.assertEqual(self.client.get(link).status_code, 403)
+        self.assertFalse(self.client.get("/auth/me").json()["is_authenticated"])
+
+    @patch("accounts.views.send_mail")
+    def test_handle_sign_in_does_not_authenticate_on_delivery_failure(self, mock_send_mail):
+        mock_send_mail.side_effect = ClientError({"Error": {"Code": "MessageRejected"}}, "SendEmail")
+        response = self._request_sign_in(self.user.handle)
+        self.assertEqual(response.status_code, 502)
+        self.assertFalse(self.client.get("/auth/me").json()["is_authenticated"])
 
     @patch("accounts.views.send_mail")
     def test_sign_in_magic_link_uses_feature_request_sender(self, mock_send_mail):
-        response = self.client.post(
-            "/auth/sign-in",
-            data=json.dumps({"email_or_handle": self.user.email}),
-            content_type="application/json",
-        )
+        response = self._request_sign_in(self.user.email)
 
         self.assertEqual(response.status_code, 200)
         mock_send_mail.assert_called_once()
@@ -212,12 +227,19 @@ class AuthEntryApiTest(TestCase):
         )
 
     def test_sign_in_returns_404_for_unknown_account(self):
-        response = self.client.post(
-            "/auth/sign-in",
-            data=json.dumps({"email_or_handle": "missing_user"}),
-            content_type="application/json",
-        )
+        response = self._request_sign_in("missing_user")
         self.assertEqual(response.status_code, 404)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_inactive_account_cannot_request_a_sign_in_link(self):
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+        for identity in (self.user.email, self.user.handle):
+            with self.subTest(identity=identity):
+                response = self._request_sign_in(identity)
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(len(mail.outbox), 0)
+                self.assertFalse(self.client.get("/auth/me").json()["is_authenticated"])
 
     def test_create_user_rejects_reserved_handle(self):
         with self.assertRaises(ValueError):

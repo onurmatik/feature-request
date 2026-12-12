@@ -5,7 +5,7 @@ from urllib.parse import quote_plus, urlsplit
 from html import escape
 
 from django.conf import settings
-from django.contrib.auth import get_user_model, login, logout
+from django.contrib.auth import get_user_model, logout
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.core.validators import validate_email
@@ -297,29 +297,21 @@ def sign_in_view(request):
     else:
         user = User.objects.filter(handle=email_or_handle.lower()).first()
 
-    if user is None:
+    if user is None or not user.is_active:
         return JsonResponse({"detail": "Account not found. Please sign up first."}, status=404)
 
-    if "@" in email_or_handle:
-        magic_link = _magic_link_url(request, user)
-        try:
-            _send_magic_link_email(
-                user=user,
-                magic_link=magic_link,
-                action="sign in",
-            )
-        except ClientError:
-            return JsonResponse(
-                {"detail": "Could not send sign-in email. Please try again in a few minutes."},
-                status=502,
-            )
-        return JsonResponse(
-            {"detail": "Sign-in link sent. Check your email."},
-            status=200,
+    try:
+        _send_magic_link_email(
+            user=user,
+            magic_link=_magic_link_url(request, user),
+            action="sign in",
         )
-
-    login(request, user, backend=settings.AUTHENTICATION_BACKENDS[0])
-    return JsonResponse(_session_payload(user))
+    except ClientError:
+        return JsonResponse(
+            {"detail": "Could not send sign-in email. Please try again in a few minutes."},
+            status=502,
+        )
+    return JsonResponse({"detail": "Sign-in link sent. Check your email."})
 
 
 @require_POST

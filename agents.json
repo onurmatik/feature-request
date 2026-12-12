@@ -849,7 +849,7 @@
       "method": "POST",
       "path": "/auth/sign-in",
       "auth": "none",
-      "description": "Sign in by email/handle or request passwordless email link."
+      "description": "Request a one-time sign-in link by email or handle. The link is sent to the account's email address."
     },
     {
       "name": "web_sign_up",

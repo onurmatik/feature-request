@@ -533,29 +533,6 @@
     return `/auth/sign-in?next=${encodeURIComponent(currentPath)}`;
   }
 
-  function getPostAuthRedirect(handle, { useCurrentPathAsFallback = false } = {}) {
-    const safeHandle = String(handle || "").trim();
-    const defaultRedirect = useCurrentPathAsFallback
-      ? `${window.location.pathname}${window.location.search}${window.location.hash}`
-      : safeHandle
-        ? `/${safeHandle}/`
-        : "/";
-    const params = new URLSearchParams(window.location.search);
-    const next = params.get("next");
-    if (!next) {
-      return defaultRedirect;
-    }
-    try {
-      const nextUrl = new URL(next, window.location.origin);
-      if (nextUrl.origin !== window.location.origin) {
-        return defaultRedirect;
-      }
-      return `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`;
-    } catch {
-      return defaultRedirect;
-    }
-  }
-
   function detailFromPayload(payload, fallback) {
     if (typeof payload?.detail === "string") {
       return payload.detail;
@@ -1571,11 +1548,11 @@
                 ? `<form class="flex flex-1 flex-col" data-form="sign-in">
                     <div class="flex-1 space-y-4 p-6">
                       <h3 class="text-lg font-bold text-[#111827]">Welcome back</h3>
-                      <p class="text-sm text-[#6b7280]">Use your email or handle to continue.</p>
-                      <div class="space-y-1.5"><label class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]">Email or Handle</label><input type="text" data-bind="signInIdentity" value="${escapeAttr(state.signInIdentity)}" class="w-full rounded-sm-ds border border-[#e5e7eb] px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-[#06B6D4]" autofocus></div>
-                      ${state.authFeedback ? `<p class="text-xs text-[#6b7280]">${escapeHtml(state.authFeedback)}</p>` : ""}
+                      <p class="text-sm text-[#6b7280]">We'll email you a one-time sign-in link.</p>
+                      <div class="space-y-1.5"><label for="sign-in-identity" class="text-[10px] font-mono font-bold uppercase tracking-wider text-[#6b7280]">Email or Handle</label><input id="sign-in-identity" type="text" autocomplete="username" data-bind="signInIdentity" value="${escapeAttr(state.signInIdentity)}" class="w-full rounded-sm-ds border border-[#e5e7eb] px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-[#06B6D4]" autofocus></div>
+                      ${state.authFeedback ? `<p role="status" class="text-xs text-[#6b7280]">${escapeHtml(state.authFeedback)}</p>` : ""}
                     </div>
-                    <div class="flex justify-end gap-3 border-t border-[#e5e7eb] bg-[#f9fafb] p-3"><button type="button" data-action="close-auth" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="submit" class="rounded-sm-ds bg-[#06B6D4] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-cyan-600 disabled:opacity-50"${disabledAttr(state.isAuthSubmitting)}>Continue</button></div>
+                    <div class="flex justify-end gap-3 border-t border-[#e5e7eb] bg-[#f9fafb] p-3"><button type="button" data-action="close-auth" class="px-4 py-2 text-sm font-bold text-[#6b7280] hover:text-[#111827]">Cancel</button><button type="submit" class="rounded-sm-ds bg-[#06B6D4] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-cyan-600 disabled:opacity-50"${disabledAttr(state.isAuthSubmitting)}>Send sign-in link</button></div>
                   </form>`
                 : `<form class="flex flex-1 flex-col" data-form="sign-up">
                     <div class="flex-1 space-y-4 p-6">
@@ -3158,7 +3135,7 @@
       return;
     }
     state.isAuthSubmitting = true;
-    state.authFeedback = "Signing in...";
+    state.authFeedback = "Sending sign-in link...";
     render();
     try {
       await ensureCsrfCookie();
@@ -3170,18 +3147,12 @@
         body: JSON.stringify({ email_or_handle: identity }),
       });
       const payload = await jsonOrEmpty(response);
-      if (!response.ok) {
-        state.authFeedback = detailFromPayload(payload, "Sign in failed.");
-        return;
-      }
-      const handle = String(payload.current_user_handle || "").trim();
-      if (!handle) {
-        state.authFeedback = detailFromPayload(payload, "Sign in link sent. Check your email.");
-        return;
-      }
-      window.location.assign(getPostAuthRedirect(handle, { useCurrentPathAsFallback: useCurrentPathAsNext }));
+      state.authFeedback = detailFromPayload(
+        payload,
+        response.ok ? "Sign-in link sent. Check your email." : "Could not send sign-in link.",
+      );
     } catch {
-      state.authFeedback = "Sign in failed. Please try again.";
+      state.authFeedback = "Could not send sign-in link. Please try again.";
     } finally {
       state.isAuthSubmitting = false;
       render();

@@ -188,7 +188,7 @@ The API is available under `/api` and auto-docs are exposed at:
 
 Auth/session endpoints remain outside `/api`:
 
-- `POST /auth/sign-in`
+- `POST /auth/sign-in` accepts an email or handle and sends a one-time link to the account's email address. The session starts when the user opens the valid link.
 - `POST /auth/sign-up`
 - `POST /auth/logout`
 - `GET /auth/me`
