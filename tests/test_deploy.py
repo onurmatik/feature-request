@@ -14,6 +14,11 @@ spec = importlib.util.spec_from_file_location(
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 restore_static_release = deploy.restore_static_release
+STAGE = "/tmp/fr-static.0123456789"
+
+
+def command_result(command):
+    return SimpleNamespace(stdout=STAGE if command.startswith("mktemp ") else "")
 
 
 class StaticReleaseTest(TestCase):
@@ -39,7 +44,7 @@ class StaticReleaseTest(TestCase):
 
     def run_command(self, connection, command, **kwargs):
         self.commands.append(command)
-        output = self.previous if command == "git rev-parse HEAD" else ""
+        output = self.previous if command == "git rev-parse HEAD" else command_result(command).stdout
         if command == "git rev-parse origin/main":
             output = self.target
         elif command.startswith("git diff --name-only"):
@@ -94,6 +99,42 @@ class StaticReleaseTest(TestCase):
             )
         self.assertFalse(any(command.startswith("git checkout") or command.startswith("git reset") for command in self.commands))
 
+    def test_build_uses_pinned_source_and_isolated_dependencies_when_lock_changes(self):
+        self.paths = "uv.lock"
+        with deploy.stage_static_files(self.connection, self.target, static_only=False) as assets:
+            self.assertEqual(assets, f"{STAGE}/assets")
+            self.assertIn(f"git archive --output={STAGE}/source.tar {self.target}", self.commands[1])
+            self.assertIn(f"UV_PROJECT_ENVIRONMENT={STAGE}/venv", self.commands[3])
+            build, prepare = self.commands[-2:]
+            self.assertIn(f"{STAGE}/venv/bin/python manage.py collectstatic --noinput", build)
+            self.assertIn("AWS_STORAGE_BUCKET_NAME=''", build)
+            self.assertIn("DATABASE_URL=sqlite:///:memory:", build)
+            self.assertIn(f"STATIC_ROOT={assets}", build)
+            self.assertIn(f"--prepare {deploy.ENV_FILE}", prepare)
+            for call in deploy.run_as_app_user.call_args_list[-3:]:
+                self.assertEqual(call.kwargs["cwd"], f"{STAGE}/source")
+        self.assertEqual(self.commands[-1], f"rm -r -- {STAGE}")
+
+    def test_changed_environment_defers_upload_until_after_migration(self):
+        self.paths = ""
+        (self.root / ".env-prod").write_bytes(b"new")
+        self.connection.sftp.return_value.open.return_value = io.BytesIO(b"old")
+        with deploy.stage_static_files(self.connection, self.target, static_only=False) as assets:
+            self.assertIn(f"{deploy.PYTHON_BIN} manage.py collectstatic", self.commands[-1])
+            self.assertFalse(any("config.static_release" in cmd for cmd in self.commands))
+            deploy.run_django_release(self.connection, assets)
+            self.assertIn("migrate --noinput", self.commands[-3])
+            self.assertIn(f"-m config.static_release {assets}", self.commands[-2])
+            self.assertIn("check --deploy", self.commands[-1])
+
+    def test_unexpected_temp_directory_is_never_used_or_removed(self):
+        deploy.run_as_app_user.side_effect = None
+        deploy.run_as_app_user.return_value = SimpleNamespace(stdout="/tmp")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected static staging directory"):
+            with deploy.stage_static_files(self.connection, self.target, static_only=True):
+                self.fail("Invalid staging directory")
+        deploy.run_as_app_user.assert_called_once()
+
 
 class StaticDeployRecoveryTest(TestCase):
     def setUp(self):
@@ -107,11 +148,12 @@ class StaticDeployRecoveryTest(TestCase):
             "get_github_token": Mock(return_value=None),
             "pause_stageops_cron": Mock(return_value=nullcontext()),
             "prepare_static_release": Mock(return_value=(self.previous, self.target)),
+            "verify_release_target": Mock(),
             "ensure_checkout": Mock(),
             "upload_environment": Mock(),
             "install_dependencies": Mock(),
             "run_django_release": Mock(),
-            "run_as_app_user": Mock(),
+            "run_as_app_user": Mock(side_effect=lambda conn, cmd, **kw: command_result(cmd)),
             "verify_revision": Mock(),
             "restart_mcp_runtime": Mock(),
             "restart_web": Mock(),
@@ -163,16 +205,36 @@ class StaticDeployRecoveryTest(TestCase):
         deploy.ensure_checkout.assert_not_called()
         deploy.restore_static_release.assert_not_called()
 
+    def test_failed_preparation_leaves_current_release_running(self):
+        def fail_upload(conn, cmd, **kw):
+            if "--prepare " in cmd:
+                raise RuntimeError("upload failed")
+            return command_result(cmd)
+
+        deploy.run_as_app_user.side_effect = fail_upload
+        with self.assertRaisesRegex(RuntimeError, "upload failed"):
+            deploy.deploy.body(None, static_only=True)
+        deploy.ensure_checkout.assert_not_called()
+        deploy.restore_static_release.assert_not_called()
+        deploy.restart_web.assert_not_called()
+        deploy.run_as_app_user.assert_called_with(self.connection, f"rm -r -- {STAGE}", warn=True)
+
     def test_recovery_restores_assets_and_verifies_schema_before_restart(self):
         steps = []
-        deploy.run_as_app_user.side_effect = lambda connection, command, **kwargs: steps.append(command)
+        def record(connection, command, **kwargs):
+            steps.append(command)
+            return command_result(command)
+
+        deploy.run_as_app_user.side_effect = record
         deploy.verify_revision.side_effect = lambda connection, revision: steps.append(("verify", revision))
         deploy.restart_mcp_runtime.side_effect = lambda connection: steps.append("mcp")
         deploy.restart_web.side_effect = lambda connection: steps.append("web")
         deploy.public_smoke.side_effect = lambda connection: steps.append("health")
         restore_static_release(self.connection, self.previous)
         self.assertEqual(steps[0], f"git reset --hard {self.previous}")
+        self.assertIn(f"git archive --output={STAGE}/source.tar {self.previous}", steps[2])
         self.assertTrue(any("collectstatic --noinput" in step for step in steps if isinstance(step, str)))
+        self.assertIn(f"{deploy.PYTHON_BIN} -m config.static_release {STAGE}/assets", steps)
         self.assertEqual(steps[-4:], [("verify", self.previous), "mcp", "web", "health"])
         self.assertFalse(any("migrate --noinput" in step for step in steps if isinstance(step, str)))
 
@@ -190,10 +252,12 @@ class FullDeploySafetyTest(TestCase):
             "get_github_token": Mock(return_value=None),
             "pause_stageops_cron": Mock(return_value=nullcontext()),
             "prepare_release": Mock(return_value=("a" * 40, "b" * 40)),
+            "environment_matches": Mock(return_value=True),
+            "run_as_app_user": Mock(side_effect=self.run_command),
             "debug": Mock(),
         }
         for name in (
-            "ensure_checkout", "upload_environment", "install_dependencies",
+            "verify_release_target", "ensure_checkout", "upload_environment", "install_dependencies",
             "run_django_release", "verify_revision", "restart_mcp_runtime",
             "restart_web", "public_smoke",
         ):
@@ -202,6 +266,13 @@ class FullDeploySafetyTest(TestCase):
             patcher = patch.object(deploy, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def run_command(self, connection, command, **kwargs):
+        if "manage.py collectstatic" in command:
+            self.steps.append("collectstatic")
+        elif "--prepare " in command:
+            self.steps.append("preupload")
+        return command_result(command)
 
     def sudo(self, command, **kwargs):
         if command.startswith("test -e"):
@@ -222,12 +293,34 @@ class FullDeploySafetyTest(TestCase):
 
     def test_code_and_schema_change_only_while_consumers_are_stopped(self):
         deploy.deploy.body(None)
+        self.assertEqual(self.steps[:4], ["collectstatic", "preupload", "verify_release_target", "pause_cron"])
         self.assertLess(self.steps.index("pause_cron"), self.steps.index("stop_runtime"))
         self.assertLess(self.steps.index("stop_runtime"), self.steps.index("ensure_checkout"))
         self.assertLess(self.steps.index("run_django_release"), self.steps.index("restart_mcp_runtime"))
         self.assertLess(self.steps.index("run_django_release"), self.steps.index("restart_web"))
         self.assertEqual(self.steps[-3:], ["public_smoke", "verify_revision", "resume_cron"])
         self.assertFalse(self.cron_paused)
+
+    def test_build_failure_cannot_stop_runtime_or_mutate_checkout(self):
+        def fail_build(conn, cmd, **kw):
+            if "collectstatic" in cmd:
+                raise RuntimeError("build failed")
+            return command_result(cmd)
+
+        deploy.run_as_app_user.side_effect = fail_build
+        with self.assertRaisesRegex(RuntimeError, "build failed"):
+            deploy.deploy.body(None)
+        self.assertFalse(self.steps)
+        self.assertFalse(self.cron_paused)
+        deploy.ensure_checkout.assert_not_called()
+        deploy.run_as_app_user.assert_called_with(self.connection, f"rm -r -- {STAGE}", warn=True)
+
+    def test_new_push_during_build_cannot_stop_runtime(self):
+        deploy.verify_release_target.side_effect = RuntimeError("changed after release preflight")
+        with self.assertRaisesRegex(RuntimeError, "changed after release preflight"):
+            deploy.deploy.body(None)
+        self.assertEqual(self.steps, ["collectstatic", "preupload"])
+        deploy.ensure_checkout.assert_not_called()
 
     def test_migration_failure_keeps_runtime_and_cron_stopped(self):
         deploy.run_django_release.side_effect = RuntimeError("migration failed")

@@ -1,12 +1,12 @@
-Run the existing native Django deployment from this directory:
+Run the native Django deployment from the repository root.
 
 ```bash
 cd .deploy/
 fab deploy
 ```
 
-For a release limited to `projects/static/` (plus this deployment contract and
-its tests), use:
+For changes limited to `projects/static/`, `.deploy/fabfile.py`,
+`.deploy/README.md` and `tests/test_deploy.py`, run this command from `.deploy/`.
 
 ```bash
 fab deploy --static-only
@@ -21,44 +21,60 @@ static files, restarts the existing services, and verifies public health and
 migration consistency before reporting the failed release. Non-static changes
 are rejected before checkout mutation.
 
-The task:
+## Preparation while the current release serves requests
 
-1. refreshes the GitHub App token when the local helper is configured;
-2. fetches and pins `origin/main`, requires a clean tracked checkout and consistent
-   current migrations, and records `.deploy-previous-revision`;
-3. pauses only `/etc/cron.d/stageops-{PROJECT_NAME}` by moving it to the ignored
-   `.stageops-{PROJECT_NAME}-deploy-paused` filename, then stops the web socket,
-   web service and MCP service before changing the mutable checkout;
-4. hard-resets the server checkout to the pinned revision;
-5. uploads `../.env-prod` (preferred) or `../.env` to
-   `/srv/apps/{PROJECT_NAME}/.env`;
-6. creates the existing native virtualenv and runs frozen production dependency
-   sync;
-7. runs `collectstatic`, Django migrations and `check --deploy`;
-8. verifies the revision and absence of pending migrations, then restarts MCP and
-   the existing `app@{PROJECT_NAME}.socket`;
-9. checks homepage and MCP discovery, verifies the revision and migrations again,
-   and restores the project crontab only after these gates pass.
+Both commands hold the shared cron/deploy lock. Fabric fetches and pins
+`origin/main`, checks the current checkout, migrations and public health,
+and records `.deploy-previous-revision`. It extracts the target commit with
+`git archive` in a private temporary directory. If `pyproject.toml`, `uv.lock`
+or `packages/` changed, it syncs a temporary virtualenv for this build.
 
-A failed full deploy leaves web/MCP stopped and the project crontab paused, even
+`collectstatic` builds files on disk with an in-memory SQLite database and
+no S3 backend. When the environment is unchanged, `config.static_release`
+lists the S3 static prefix and uploads missing content-hashed files. The
+running release keeps its original URLs, unversioned files and manifest.
+Fabric fetches again to check the pinned revision before activation. A build,
+pre-upload or revision check failure leaves the current services running.
+
+## Full release activation
+
+1. Pause `/etc/cron.d/stageops-{PROJECT_NAME}` by moving it to the ignored
+   `.stageops-{PROJECT_NAME}-deploy-paused` filename. Stop the web socket,
+   web service and MCP service before changing the shared checkout.
+2. Reset the server checkout to the pinned revision. Upload `../.env-prod`
+   (preferred) or `../.env` to `/srv/apps/{PROJECT_NAME}/.env` when available.
+   Sync the production virtualenv with the frozen lockfile.
+3. Apply migrations, publish the staged assets and run `check --deploy`.
+4. Verify the revision and absence of pending migrations. Restart MCP and
+   the existing `app@{PROJECT_NAME}.socket`.
+5. Check the homepage and MCP discovery, then verify the revision and migrations
+   again. Restore the project crontab only after these checks pass.
+
+A failed full activation leaves web/MCP stopped and the project crontab paused, even
 after the deploy lock is released. It refuses another deploy while that paused
 crontab exists. Recover using the recorded revision only after checking its
-compatibility with the current schema, environment and dependencies; otherwise
+compatibility with the current schema, environment and dependencies. Otherwise
 roll forward. Do not reverse migrations blindly. After recovery checks pass,
 restore the saved crontab to its original filename. Static-only releases retain
 their automatic previous-revision recovery and don't pause the crontab.
 
-`collectstatic` publishes content-hashed assets and a manifest for Django's
+## Static publication
+
+`collectstatic` builds content-hashed assets and a manifest for Django's
 `static` template tag. The widget loader's CSS dependency is rewritten as part of
 this step, so CSS-only changes also version the loader. S3 uploads use a one-year
 immutable cache policy for hashed files and revalidation for unversioned files
 and the manifest.
-Keep older hashed assets available for pages or third-party embeds that still
-reference them. Do not use `collectstatic --clear` during a release. After S3
-publication, `collectstatic` atomically replaces a local copy of the manifest at
+At activation, the publisher lists the target prefix again, verifies the build
+and compares file contents against S3 ETags. It fills in missing hashed assets,
+updates changed unversioned files and publishes `staticfiles.json` last.
+When the environment changes, all S3 writes use the new target at activation.
+Older hashed assets remain available for open pages and third-party embeds.
+Do not use `collectstatic --clear` during a release. After S3 publication,
+the publisher atomically replaces the local copy of the manifest at
 `STATIC_ROOT/<bucket>.json`. This directory must be writable by the app user.
 Workers read the local copy on cold start and fall back to S3 if it is missing.
-Run `collectstatic` on each app host for both releases and rollbacks.
+Use the same build and publish steps for each host and for static rollbacks.
 
 Gunicorn reads `gunicorn.conf.py` from the checkout and initializes Django once
 before forking workers. Restart the Gunicorn master on code changes. Socket

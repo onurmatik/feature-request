@@ -174,10 +174,11 @@ exception. Reintroducing global HTTP redirects fails the OAuth deploy check.
     --minify
   ```
 
-- Collect static files for deployment:
+- Build static files locally. Production deploys use the
+  [Fabric release workflow](.deploy/README.md) to prepare assets while the site is online.
 
   ```bash
-  uv run python manage.py collectstatic
+  AWS_STORAGE_BUCKET_NAME='' uv run python manage.py collectstatic --noinput
   ```
 
 ## API Access

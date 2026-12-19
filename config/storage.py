@@ -26,7 +26,28 @@ class ManifestStaticFilesStorage(AssetManifestMixin, StaticFilesStorage):
     pass
 
 
-class S3ManifestStaticFilesStorage(AssetManifestMixin, S3Storage):
+def replace_static_file(path: Path, content: bytes):
+    """Readers must see a complete old or new file, including during rollback."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_bytes(content)
+        staged.replace(path)
+
+
+class PublicAssetStorage(S3Storage):
+    def get_object_parameters(self, name):
+        parameters = super().get_object_parameters(name).copy()
+        # Unversioned embeds and the manifest must be revalidated.
+        parameters["CacheControl"] = (
+            "public, max-age=31536000, immutable"
+            if re.search(r"\.[0-9a-f]{12}\.[^/]+$", name)
+            else "no-cache"
+        )
+        return parameters
+
+
+class S3ManifestStaticFilesStorage(AssetManifestMixin, PublicAssetStorage):
     def __init__(self, *args, local_manifest=None, **kwargs):
         self.local_manifest = Path(local_manifest) if local_manifest else None
         super().__init__(*args, **kwargs)
@@ -47,19 +68,4 @@ class S3ManifestStaticFilesStorage(AssetManifestMixin, S3Storage):
             manifest = super().read_manifest()
             if manifest is None:
                 raise FileNotFoundError(self.manifest_name)
-            self.local_manifest.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=self.local_manifest.parent) as directory:
-                staged = Path(directory) / self.manifest_name
-                staged.write_text(manifest, encoding="utf-8")
-                staged.replace(self.local_manifest)
-
-    def get_object_parameters(self, name):
-        parameters = super().get_object_parameters(name).copy()
-        # Keep legacy unversioned embed URLs usable while hashed assets can be
-        # cached permanently. The manifest must also be revalidated.
-        parameters["CacheControl"] = (
-            "public, max-age=31536000, immutable"
-            if re.search(r"\.[0-9a-f]{12}\.[^/]+$", name)
-            else "no-cache"
-        )
-        return parameters
+            replace_static_file(self.local_manifest, manifest.encode("utf-8"))

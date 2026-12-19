@@ -181,6 +181,22 @@ def git_command(
     run_as_app_user(connection, command, cwd=cwd)
 
 
+def check_pinned_revision(connection: Connection, expected_revision: str) -> None:
+    fetched = run_as_app_user(
+        connection, "git rev-parse origin/main", cwd=PROJECT_DIR, hide=True
+    ).stdout.strip()
+    if fetched != expected_revision:
+        raise RuntimeError("origin/main changed after release preflight")
+
+
+def verify_release_target(
+    connection: Connection, token: Optional[str], expected_revision: str,
+) -> None:
+    # A long build can race another push. Fail before stopping any consumers.
+    git_command(connection, "fetch origin main --prune", cwd=PROJECT_DIR, token=token)
+    check_pinned_revision(connection, expected_revision)
+
+
 def ensure_checkout(
     connection: Connection,
     *,
@@ -188,48 +204,45 @@ def ensure_checkout(
     token: Optional[str],
     expected_revision: Optional[str] = None,
 ) -> None:
-    connection.run(f"mkdir -p {quote(PROJECT_DIR)}")
-    if USER != APP_USER:
-        connection.sudo(f"chown {quote(APP_USER)}:{quote(APP_USER)} {quote(PROJECT_DIR)}")
+    if expected_revision is not None:
+        check_pinned_revision(connection, expected_revision)
+    else:
+        connection.run(f"mkdir -p {quote(PROJECT_DIR)}")
+        if USER != APP_USER:
+            connection.sudo(f"chown {quote(APP_USER)}:{quote(APP_USER)} {quote(PROJECT_DIR)}")
 
-    has_git = connection.run(
-        f"test -d {quote(PROJECT_DIR + '/.git')}",
-        warn=True,
-        hide=True,
-    ).ok
-    if not has_git:
-        is_empty = connection.run(
-            f'test -z "$(find {quote(PROJECT_DIR)} -mindepth 1 -maxdepth 1 -print -quit)"',
+        has_git = connection.run(
+            f"test -d {quote(PROJECT_DIR + '/.git')}",
             warn=True,
             hide=True,
         ).ok
-        if not is_empty:
-            raise RuntimeError(f"{PROJECT_DIR} exists and is not an empty Git checkout")
-        git_command(
-            connection,
-            f"clone {quote(source_url)} {quote(PROJECT_DIR)}",
-            token=token,
-        )
-        run_as_app_user(
-            connection,
-            f"git remote set-url origin {quote(source_url)}",
-            cwd=PROJECT_DIR,
-        )
-        return
+        if not has_git:
+            is_empty = connection.run(
+                f'test -z "$(find {quote(PROJECT_DIR)} -mindepth 1 -maxdepth 1 -print -quit)"',
+                warn=True,
+                hide=True,
+            ).ok
+            if not is_empty:
+                raise RuntimeError(f"{PROJECT_DIR} exists and is not an empty Git checkout")
+            git_command(
+                connection,
+                f"clone {quote(source_url)} {quote(PROJECT_DIR)}",
+                token=token,
+            )
+            run_as_app_user(
+                connection,
+                f"git remote set-url origin {quote(source_url)}",
+                cwd=PROJECT_DIR,
+            )
+            return
 
-    git_command(connection, "fetch origin main --prune", cwd=PROJECT_DIR, token=token)
-    if expected_revision is not None:
-        fetched_revision = run_as_app_user(
-            connection, "git rev-parse origin/main", cwd=PROJECT_DIR, hide=True
-        ).stdout.strip()
-        if fetched_revision != expected_revision:
-            raise RuntimeError("origin/main changed after release preflight")
+        git_command(connection, "fetch origin main --prune", cwd=PROJECT_DIR, token=token)
     run_as_app_user(connection, "git checkout main", cwd=PROJECT_DIR)
     run_as_app_user(connection, "git reset --hard origin/main", cwd=PROJECT_DIR)
 
 
-def upload_environment(connection: Connection) -> None:
-    source = next(
+def environment_source() -> Optional[Path]:
+    return next(
         (
             candidate
             for candidate in (PROJECT_ROOT / ".env-prod", PROJECT_ROOT / ".env")
@@ -237,6 +250,21 @@ def upload_environment(connection: Connection) -> None:
         ),
         None,
     )
+
+
+def environment_matches(connection: Connection) -> bool:
+    source = environment_source()
+    if source is None:
+        return True
+    try:
+        with connection.sftp().open(ENV_FILE, "rb") as remote_file:
+            return remote_file.read() == source.read_bytes()
+    except FileNotFoundError:
+        return False
+
+
+def upload_environment(connection: Connection) -> None:
+    source = environment_source()
     if source is None:
         debug("No .env-prod or .env found; preserving the server environment")
         return
@@ -273,17 +301,73 @@ def install_dependencies(connection: Connection) -> None:
     )
 
 
-def run_django_release(connection: Connection) -> None:
-    run_as_app_user(
-        connection,
-        f"{quote(PYTHON_BIN)} manage.py collectstatic --noinput",
-        cwd=PROJECT_DIR,
-    )
-    run_as_app_user(
-        connection,
-        f"{quote(PYTHON_BIN)} manage.py migrate --noinput",
-        cwd=PROJECT_DIR,
-    )
+@contextmanager
+def stage_static_files(connection: Connection, revision: str, *, static_only: bool):
+    """Build a pinned snapshot without changing the running checkout or its venv."""
+    stage = run_as_app_user(
+        connection, "mktemp -d /tmp/fr-static.XXXXXXXXXX", hide=True,
+    ).stdout.strip()
+    if not re.fullmatch(r"/tmp/fr-static\.[A-Za-z0-9]{10}", stage):
+        raise RuntimeError("Unexpected static staging directory")
+    source = f"{stage}/source"
+    assets = f"{stage}/assets"
+    try:
+        with timed_step("Static build"):
+            run_as_app_user(
+                connection,
+                f"mkdir {source} && git archive --output={stage}/source.tar {quote(revision)} "
+                f"&& tar -xf {stage}/source.tar -C {source} && test -f {source}/config/static_release.py",
+                cwd=PROJECT_DIR,
+            )
+            python = PYTHON_BIN
+            if not static_only and run_as_app_user(
+                connection,
+                f"git diff --name-only HEAD {quote(revision)} -- pyproject.toml uv.lock packages/",
+                cwd=PROJECT_DIR, hide=True,
+            ).stdout.strip():
+                run_as_app_user(
+                    connection,
+                    f"UV_PROJECT_ENVIRONMENT={stage}/venv {quote(VENV_DIR + '/bin/uv')} "
+                    f"sync --frozen --no-dev --python {quote(PYTHON_BIN)}",
+                    cwd=source,
+                )
+                python = f"{stage}/venv/bin/python"
+            isolated = (
+                "PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 "
+                "PYTHONPATH='' DJANGO_SETTINGS_MODULE=config.settings "
+                "DATABASE_URL=sqlite:///:memory: FEATURE_REQUEST_MCP_PRODUCTION_ENABLED=false "
+                f"DEBUG=false STATIC_ROOT={assets} {quote(python)}"
+            )
+            run_as_app_user(
+                connection,
+                f"AWS_STORAGE_BUCKET_NAME='' {isolated} manage.py collectstatic --noinput",
+                cwd=source,
+            )
+        # Static-only preflight already verified the environment. With new
+        # credentials or a different bucket, publish to the new target only.
+        if static_only or environment_matches(connection):
+            with timed_step("Upload immutable assets"):
+                run_as_app_user(
+                    connection,
+                    f"{isolated} -m config.static_release {assets} --prepare {quote(ENV_FILE)}",
+                    cwd=source,
+                )
+        yield assets
+    finally:
+        # Only the private mktemp directory created and validated above.
+        run_as_app_user(connection, f"rm -r -- {quote(stage)}", warn=True)
+
+
+def activate_static_files(connection: Connection, assets: str) -> None:
+    with timed_step("Publish static files and manifest"):
+        run_as_app_user(
+            connection, f"{quote(PYTHON_BIN)} -m config.static_release {quote(assets)}", cwd=PROJECT_DIR
+        )
+
+
+def run_django_release(connection: Connection, assets: str) -> None:
+    run_as_app_user(connection, f"{quote(PYTHON_BIN)} manage.py migrate --noinput", cwd=PROJECT_DIR)
+    activate_static_files(connection, assets)
     run_as_app_user(
         connection,
         f"{quote(PYTHON_BIN)} manage.py check --deploy",
@@ -365,15 +449,8 @@ def prepare_release(
     ]
     if static_only and unsupported:
         raise RuntimeError("Static release contains non-static changes: " + ", ".join(unsupported))
-    source = next(
-        (path for path in (PROJECT_ROOT / ".env-prod", PROJECT_ROOT / ".env") if path.is_file()),
-        None,
-    )
-    if static_only and source is not None:
-        with connection.sftp().open(ENV_FILE, "rb") as remote_file:
-            environment_matches = remote_file.read() == source.read_bytes()
-        if not environment_matches:
-            raise RuntimeError("Static release cannot change the server environment")
+    if static_only and not environment_matches(connection):
+        raise RuntimeError("Static release cannot change the server environment")
     for command in ("migrate --check", "makemigrations --check --dry-run", "check --deploy"):
         run_as_app_user(connection, f"{quote(PYTHON_BIN)} manage.py {command}", cwd=PROJECT_DIR)
     public_smoke(connection)
@@ -436,9 +513,8 @@ def verify_revision(connection: Connection, expected: str) -> None:
 def restore_static_release(connection: Connection, previous: str) -> None:
     debug(f"Restoring previous static release {previous}")
     run_as_app_user(connection, f"git reset --hard {quote(previous)}", cwd=PROJECT_DIR)
-    run_as_app_user(
-        connection, f"{quote(PYTHON_BIN)} manage.py collectstatic --noinput", cwd=PROJECT_DIR
-    )
+    with stage_static_files(connection, previous, static_only=True) as assets:
+        activate_static_files(connection, assets)
     run_as_app_user(
         connection, f"{quote(PYTHON_BIN)} manage.py check --deploy", cwd=PROJECT_DIR
     )
@@ -474,38 +550,36 @@ def deploy(_context, static_only=False):
             prepare_static_release(connection, token)
             if static_only else prepare_release(connection, token)
         )
-        try:
-            with nullcontext() if static_only else quiesce_runtime(connection):
-                with timed_step("Repository update"):
-                    ensure_checkout(
-                        connection, source_url=source_url, token=token,
-                        expected_revision=boundary[1],
-                    )
-                if not static_only:
-                    with timed_step("Environment upload"):
-                        upload_environment(connection)
-                    with timed_step("Production dependency sync"):
-                        install_dependencies(connection)
-                    with timed_step("Django release steps"):
-                        run_django_release(connection)
-                else:
-                    with timed_step("Static files"):
-                        run_as_app_user(
-                            connection, f"{quote(PYTHON_BIN)} manage.py collectstatic --noinput",
-                            cwd=PROJECT_DIR,
+        with stage_static_files(connection, boundary[1], static_only=static_only) as assets:
+            verify_release_target(connection, token, boundary[1])
+            try:
+                with nullcontext() if static_only else quiesce_runtime(connection):
+                    with timed_step("Repository update"):
+                        ensure_checkout(
+                            connection, source_url=source_url, token=token,
+                            expected_revision=boundary[1],
                         )
-                verify_revision(connection, boundary[1])
-                with timed_step("StageOps-managed MCP restart"):
-                    restart_mcp_runtime(connection)
-                with timed_step("Web service restart"):
-                    restart_web(connection)
-                with timed_step("Public smoke"):
-                    public_smoke(connection)
-                verify_revision(connection, boundary[1])
-        except Exception:
-            if static_only:
-                restore_static_release(connection, boundary[0])
-            raise
+                    if not static_only:
+                        with timed_step("Environment upload"):
+                            upload_environment(connection)
+                        with timed_step("Production dependency sync"):
+                            install_dependencies(connection)
+                        with timed_step("Django release steps"):
+                            run_django_release(connection, assets)
+                    else:
+                        activate_static_files(connection, assets)
+                    verify_revision(connection, boundary[1])
+                    with timed_step("StageOps-managed MCP restart"):
+                        restart_mcp_runtime(connection)
+                    with timed_step("Web service restart"):
+                        restart_web(connection)
+                    with timed_step("Public smoke"):
+                        public_smoke(connection)
+                    verify_revision(connection, boundary[1])
+            except Exception:
+                if static_only:
+                    restore_static_release(connection, boundary[0])
+                raise
 
 
 ns = Collection(deploy)
