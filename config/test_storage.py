@@ -1,6 +1,10 @@
 import io
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from textwrap import dedent
+from unittest.mock import patch
 
 from django.conf import settings
 from django.core.files.storage import FileSystemStorage
@@ -97,6 +101,66 @@ class StaticAssetVersioningTest(SimpleTestCase):
         )
         for path in ("static/projects/embed-widget.js", "static/staticfiles.json"):
             self.assertEqual(s3.get_object_parameters(path)["CacheControl"], "no-cache")
+
+    def test_s3_manifest_is_replaced_only_after_successful_publication(self):
+        original = self.collect()
+        remote = FileSystemStorage(location=self.collected)
+        mirror = self.root / "local" / "test-assets.json"
+        storage = S3ManifestStaticFilesStorage(
+            manifest_storage=remote, local_manifest=mirror, bucket_name="test-assets",
+        )
+        # A missing mirror falls back to the previously published manifest.
+        self.assertEqual(storage.hashed_files, original.hashed_files)
+        storage.save_manifest()
+        first = mirror.read_bytes()
+        self.assertEqual(first, (self.collected / "staticfiles.json").read_bytes())
+
+        storage.hashed_files["projects/app.js"] = "projects/app.123456789abc.js"
+        with patch.object(remote, "_save", side_effect=OSError("upload failed")):
+            with self.assertRaisesRegex(OSError, "upload failed"):
+                storage.save_manifest()
+        self.assertEqual(mirror.read_bytes(), first)
+        storage.save_manifest()
+        self.assertNotEqual(mirror.read_bytes(), first)
+        self.assertEqual(mirror.read_bytes(), (self.collected / "staticfiles.json").read_bytes())
+
+    def test_cold_homepage_uses_local_manifest_without_s3_clients_or_ai_sdks(self):
+        original = self.collect()
+        mirror = self.root / "test-assets.json"
+        S3ManifestStaticFilesStorage(
+            manifest_storage=FileSystemStorage(location=self.collected),
+            local_manifest=mirror,
+            bucket_name="test-assets",
+        ).save_manifest()
+        # Use a fresh interpreter so imports from other tests cannot mask startup work.
+        probe = dedent("""
+            import sys
+            from unittest.mock import patch
+            with patch("boto3.Session", side_effect=AssertionError("unexpected AWS session")):
+                from featurerequest.wsgi import application
+                from django.test import Client
+                response = Client(HTTP_HOST="localhost").get("/", secure=True)
+            assert response.status_code == 200
+            assert "no-store" in response["Cache-Control"]
+            assert "csrftoken" in response.cookies
+            assert "openai" not in sys.modules and "mcp" not in sys.modules
+            assert sys.argv[1].encode() in response.content
+        """)
+        url = "https://test-assets.s3.amazonaws.com/static/" + original.stored_name("projects/app.js")
+        result = subprocess.run(
+            [sys.executable, "-c", probe, url],
+            cwd=settings.BASE_DIR,
+            env={
+                "PYTHONPATH": str(settings.BASE_DIR / "packages/django-embedded-mcp/src"),
+                "PYTHON_DOTENV_DISABLED": "1",
+                "DEBUG": "false",
+                "STATIC_ROOT": str(self.root),
+                "AWS_STORAGE_BUCKET_NAME": "test-assets",
+                "DATABASE_URL": "sqlite:///:memory:",
+            },
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @override_settings(DEBUG=True)
     def test_development_does_not_require_collectstatic(self):

@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from django.conf import settings
 from django.db.models import Count, F, OuterRef, Subquery
 from django.db.models.functions import Coalesce
-from openai import OpenAI
 
 from accounts.models import gravatar_url_for_email
 
@@ -448,12 +447,18 @@ def issue_event_to_dict(event: IssueEvent) -> dict:
     }
 
 
+def _openai_client(*, api_key: str):
+    from openai import OpenAI
+
+    return OpenAI(api_key=api_key)
+
+
 def moderate_board_content(
     label: str,
     content: str,
     *,
     issue_type: str | None = None,
-    client_factory=OpenAI,
+    client_factory=_openai_client,
 ) -> None:
     api_key = settings.OPENAI_API_KEY.strip()
     if not api_key:
@@ -525,7 +530,7 @@ def moderate_issue_submission(
     title: str,
     description: str,
     *,
-    client_factory=OpenAI,
+    client_factory=_openai_client,
 ) -> None:
     content = (
         f"issue_type: {issue_type}\n"
@@ -541,7 +546,7 @@ def moderate_comment_submission(
     body: str,
     issue: Issue,
     *,
-    client_factory=OpenAI,
+    client_factory=_openai_client,
 ) -> None:
     recent_comments = issue.comments.order_by("-created_at").values_list("body", flat=True)[:3]
     context_lines = [
@@ -557,7 +562,7 @@ def moderate_comment_submission(
     moderate_board_content("Comment", content, client_factory=client_factory)
 
 
-def moderate_project_spec(content: str, *, client_factory=OpenAI) -> None:
+def moderate_project_spec(content: str, *, client_factory=_openai_client) -> None:
     moderate_board_content(
         "Product scope",
         content,
@@ -627,7 +632,7 @@ def evaluate_embed_feedback(
     *,
     feedback: str,
     spec: ProjectSpec | None,
-    client_factory=OpenAI,
+    client_factory=_openai_client,
 ) -> EmbedFeedbackEvaluation:
     started_at = time.monotonic()
     fallback = EmbedFeedbackEvaluation(
@@ -777,7 +782,7 @@ def evaluate_request_scope(
     issue_type: str,
     title: str,
     description: str,
-    client_factory=OpenAI,
+    client_factory=_openai_client,
 ) -> ScopeEvaluation:
     started_at = time.monotonic()
     api_key = settings.OPENAI_API_KEY.strip()
@@ -975,7 +980,7 @@ def generate_spec_change_proposal(
     *,
     spec: ProjectSpec,
     issue: Issue,
-    client_factory=OpenAI,
+    client_factory=_openai_client,
 ) -> tuple[str, str]:
     api_key = settings.OPENAI_API_KEY.strip()
     if not api_key:

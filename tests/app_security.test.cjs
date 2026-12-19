@@ -11,13 +11,16 @@ const page = (items, options = {}) => response({
   items, total: items.length, has_requests: items.length > 0, next_cursor: null, ...options,
 });
 
-function app(path, fetch) {
+const viewer = { isAuthenticated: true, currentUserHandle: "viewer", user_id: 42, linkLifetimeSeconds: 1800 };
+const guest = { isAuthenticated: false, currentUserHandle: "", user_id: null, linkLifetimeSeconds: 1800 };
+
+function createApp(path, fetch, bootstrap = viewer) {
   const root = {
     addEventListener() {}, querySelectorAll: () => [], querySelector: () => null, innerHTML: "",
     toggleAttribute(name, value) { this[name] = value; },
   };
   const window = {
-    __FR_BOOTSTRAP__: { isAuthenticated: true, currentUserHandle: "viewer", user_id: 42, linkLifetimeSeconds: 1800 },
+    __FR_BOOTSTRAP__: bootstrap,
     addEventListener() {},
     setInterval: () => 1,
     clearInterval() {}, setTimeout, clearTimeout,
@@ -48,17 +51,22 @@ function app(path, fetch) {
   };
   const copied = [];
   const navigator = { clipboard: { writeText: async text => copied.push(text) } };
-  // Exercise the actual handlers with deterministic responses, without starting route loads.
+  // Let startup tests call init after attaching observers.
   const api = vm.runInNewContext(source.replace("  init();", `
-    applyRouteToState();
     return {
-      state, render, getComputed, handleInput, draftFor, handlePostComment,
+      init, state, render, getComputed, handleInput, draftFor, handlePostComment,
       handleSendDirectMessage, refreshComments, refreshApiTokens, changeToken,
       handleCopyAgentPromptFromSettings, handleCopyProjectAgentPrompt, removeLegacyAgentSecrets,
       applyRouteToState, handleAction, refreshIssues, refreshIssueDetail, absoluteIssueDetailUrl, handleSubmitNewIssue,
       refreshMessages, buildIssueAgentPromptText, sendAuthLink, selectPlan, handleUpvote,
     };`), { window, document, navigator, fetch, URL, URLSearchParams, AbortController });
   return { ...api, root, window, copied };
+}
+
+function app(path, fetch) {
+  const ui = createApp(path, fetch);
+  ui.applyRouteToState();
+  return ui;
 }
 
 function type(app, draft, value) {
@@ -73,6 +81,39 @@ const issues = [
   { id: 14, title: "Export 14", project_id: 1, issue_type: "feature", status: "open" },
   { id: 15, title: "Export 15", project_id: 2, issue_type: "feature", status: "open" },
 ];
+
+test("landing renders once from the session bootstrap without a fetch", async () => {
+  for (const [path, session, expected] of [
+    ["/", guest, />Sign in<\/button>/],
+    ["/", viewer, /href="\/viewer\/"[^>]*>Workspace<\/a>/],
+    ["/sign-in/", guest, /data-form="sign-in"/],
+    ["/sign-up/", guest, /data-form="sign-up"/],
+    ["/sign-in/", viewer, />Workspace<\/a>/],
+    ["/?plan=pro_30", viewer, />Continue to checkout<\/button>/],
+  ]) {
+    const calls = [];
+    const renders = [];
+    const ui = createApp(path, async url => { calls.push(url); return response({}); }, session);
+    Object.defineProperty(ui.root, "innerHTML", { set(html) { renders.push(html); } });
+    await ui.init();
+    assert.deepEqual(calls, [], path);
+    assert.equal(renders.length, 1, path);
+    assert.match(renders[0], expected);
+    if (session.isAuthenticated) assert.doesNotMatch(renders[0], /data-modal="auth"/);
+    assert.equal(ui.window.location.search, "");
+  }
+});
+
+test("private route loads use the bootstrapped actor immediately", async () => {
+  const calls = [];
+  const ui = createApp("/settings/api/", async (url, options) => {
+    calls.push([url, options?.headers?.["X-FeatureRequest-Actor"]]);
+    return response([]);
+  });
+  await ui.init();
+  assert.deepEqual(calls, [["/api/auth/tokens", "42"]]);
+  assert.equal(ui.state.tokenStatusReady, true);
+});
 
 test("guest pricing waits for email verification and never starts checkout", async () => {
   for (const plan of ["free", "pro_30"]) {

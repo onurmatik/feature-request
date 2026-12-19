@@ -3021,28 +3021,6 @@
       </dialog>`;
   }
 
-  async function refreshSession() {
-    const response = await fetch("/auth/me");
-    if (!response.ok) {
-      state.isAuthenticated = false;
-      state.currentUserId = null;
-      state.currentUserHandle = "";
-      state.currentUserAvatarUrl = "";
-      state.subscriptionTier = "free";
-      state.subscriptionStatus = "";
-      state.projectLimit = 1;
-      return;
-    }
-    const data = await response.json();
-    state.currentUserId = data.user_id || null;
-    state.isAuthenticated = Boolean(data.is_authenticated);
-    state.currentUserHandle = String(data.current_user_handle || "");
-    state.currentUserAvatarUrl = String(data.current_user_avatar_url || "");
-    state.subscriptionTier = String(data.subscription_tier || "free").toLowerCase();
-    state.subscriptionStatus = String(data.subscription_status || "").toLowerCase();
-    state.projectLimit = Number(data.project_limit || 1);
-  }
-
   async function refreshProjects() {
     if (!state.ownerHandle) {
       state.projects = [];
@@ -5315,10 +5293,7 @@
   }
 
   async function runRouteLoads() {
-    if (isLandingRoute()) {
-      render();
-      return;
-    }
+    if (isLandingRoute()) return;
     const route = parseRoute();
     if (route.kind === "notFound") {
       state.isRouteNotFound = true;
@@ -5381,23 +5356,12 @@
   async function init() {
     removeLegacyAgentSecrets();
     applyRouteToState();
-    state.authMode = initialAuthModeFromRoute();
-    render();
-    try {
-      await refreshSession();
-    } catch {
-      state.isAuthenticated = false;
-      state.currentUserId = null;
-      state.currentUserHandle = "";
-      state.currentUserAvatarUrl = "";
-    }
-    if (state.isAuthenticated && isLandingRoute()) {
-      state.authMode = null;
-      if (new URLSearchParams(window.location.search).get("plan") === "pro_30") {
-        state.selectedPlanId = "pro_30";
-        state.isPricingOpen = true;
-        window.history.replaceState(null, "", "/");
-      }
+    if (!state.isAuthenticated) {
+      state.authMode = initialAuthModeFromRoute();
+    } else if (isLandingRoute() && new URLSearchParams(window.location.search).get("plan") === "pro_30") {
+      state.selectedPlanId = "pro_30";
+      state.isPricingOpen = true;
+      window.history.replaceState(null, "", "/");
     }
     render();
     await runRouteLoads();

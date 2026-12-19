@@ -27,7 +27,6 @@ from django.utils import timezone
 from django.utils.cache import add_never_cache_headers
 from ninja import Router, Schema
 from ninja.errors import HttpError
-from openai import OpenAI
 
 from accounts.models import gravatar_url_for_email
 
@@ -819,7 +818,6 @@ def _moderate_board_content(label: str, content: str, issue_type: str | None = N
             label,
             content,
             issue_type=issue_type,
-            client_factory=OpenAI,
         )
     except DomainRuleError as exc:
         if exc.code == "dependency_unavailable":
@@ -1262,7 +1260,7 @@ def upsert_project_spec(request, project_id: int, payload: ProjectSpecUpsertIn):
     if payload.expected_revision < 0:
         raise HttpError(400, "expected_revision cannot be negative.")
     try:
-        moderate_project_spec(payload.content, client_factory=OpenAI)
+        moderate_project_spec(payload.content)
     except DomainRuleError as exc:
         _raise_domain_http_error(exc)
 
@@ -1587,7 +1585,6 @@ def create_issue(request, owner_handle: str, project_slug: str, payload: IssueCr
             issue_type=payload.issue_type,
             title=title,
             description=description,
-            client_factory=OpenAI,
         )
         if spec is not None
         else None
@@ -1686,7 +1683,6 @@ def create_embed_submission(
     evaluation = evaluate_embed_feedback(
         feedback=feedback,
         spec=spec,
-        client_factory=OpenAI,
     )
     created = False
     with transaction.atomic():
@@ -1818,7 +1814,6 @@ def retry_issue_scope_assessment(request, issue_id: int):
         issue_type=issue.issue_type,
         title=issue.title,
         description=issue.description,
-        client_factory=OpenAI,
     )
     with transaction.atomic():
         _lock_resource_project("request", issue_id)
@@ -1872,7 +1867,6 @@ def create_issue_spec_change_proposal(request, issue_id: int):
         proposed_content, summary = generate_spec_change_proposal(
             spec=spec,
             issue=issue,
-            client_factory=OpenAI,
         )
     except DomainRuleError as exc:
         _raise_domain_http_error(exc)

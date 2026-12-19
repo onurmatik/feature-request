@@ -1,4 +1,6 @@
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from django.contrib.staticfiles.storage import ManifestFilesMixin, StaticFilesStorage
 from storages.backends.s3 import S3Storage
@@ -25,6 +27,32 @@ class ManifestStaticFilesStorage(AssetManifestMixin, StaticFilesStorage):
 
 
 class S3ManifestStaticFilesStorage(AssetManifestMixin, S3Storage):
+    def __init__(self, *args, local_manifest=None, **kwargs):
+        self.local_manifest = Path(local_manifest) if local_manifest else None
+        super().__init__(*args, **kwargs)
+
+    def read_manifest(self):
+        if self.local_manifest:
+            try:
+                return self.local_manifest.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                pass
+        return super().read_manifest()
+
+    def save_manifest(self):
+        super().save_manifest()
+        if self.local_manifest:
+            # Publish locally only after S3 succeeds. Workers starting during a
+            # static-only release must see a complete old or new manifest.
+            manifest = super().read_manifest()
+            if manifest is None:
+                raise FileNotFoundError(self.manifest_name)
+            self.local_manifest.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=self.local_manifest.parent) as directory:
+                staged = Path(directory) / self.manifest_name
+                staged.write_text(manifest, encoding="utf-8")
+                staged.replace(self.local_manifest)
+
     def get_object_parameters(self, name):
         parameters = super().get_object_parameters(name).copy()
         # Keep legacy unversioned embed URLs usable while hashed assets can be

@@ -14,7 +14,6 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.clickjacking import xframe_options_exempt
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_http_methods
-from openai import OpenAI
 
 from .embed import get_or_create_embed_user, token_digest
 from .events import record_issue_event
@@ -213,7 +212,6 @@ def embed_submission_verify(request, token):
             issue_type=submission.issue_type,
             title=submission.title,
             description=submission.description,
-            client_factory=OpenAI,
         )
         if spec is not None
         else None

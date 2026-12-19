@@ -216,6 +216,13 @@ if AWS_STORAGE_BUCKET_NAME:
                 "location": "static",
                 "file_overwrite": True,
                 "querystring_auth": False,
+                "local_manifest": STATIC_ROOT / f"{AWS_STORAGE_BUCKET_NAME}.json",
+                # Public virtual-hosted URLs need no per-thread boto client.
+                # Dotted buckets still need boto's path-style addressing for TLS.
+                "custom_domain": (
+                    f"{AWS_STORAGE_BUCKET_NAME}.s3.amazonaws.com"
+                    if "." not in AWS_STORAGE_BUCKET_NAME else None
+                ),
             },
         },
     }
@@ -304,7 +311,7 @@ if FEATURE_REQUEST_MCP_PRODUCTION_ENABLED and (
     )
 
 with (BASE_DIR / "agent" / "contract.yaml").open(encoding="utf-8") as contract_file:
-    AGENT_CONTRACT = yaml.safe_load(contract_file)
+    AGENT_CONTRACT = yaml.load(contract_file, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 FEATURE_REQUEST_MCP_OAUTH_SCOPES = tuple(AGENT_CONTRACT["scopes"])
 FEATURE_REQUEST_MCP_BOOTSTRAP_SCOPES = tuple(
     AGENT_CONTRACT["tools"][AGENT_CONTRACT["bootstrap"]["tool"]]["required_scopes"]

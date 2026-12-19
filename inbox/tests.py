@@ -93,7 +93,7 @@ class OwnerMessageApiTest(TestCase):
         self.assertIn("Please prioritize search improvements.", mock_send_mail.call_args.args[1])
 
     @override_settings(OPENAI_API_KEY="test-openai-key")
-    @patch("inbox.api.OpenAI")
+    @patch("openai.OpenAI")
     @patch("inbox.api.send_mail")
     def test_rejects_spam_message(self, mock_send_mail, mock_openai):
         mocked_client = Mock()

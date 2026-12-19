@@ -11,7 +11,7 @@ from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from ninja import Router, Schema
 from ninja.errors import HttpError
-from openai import OpenAI
+
 from accounts.models import gravatar_url_for_email
 
 from projects.models import Project
@@ -90,6 +90,8 @@ def _moderate_message_submission(body: str):
     api_key = settings.OPENAI_API_KEY.strip()
     if not api_key:
         return
+
+    from openai import OpenAI
 
     client = OpenAI(api_key=api_key)
     instructions = (

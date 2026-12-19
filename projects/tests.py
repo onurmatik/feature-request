@@ -425,7 +425,7 @@ class IssueApiTest(TestCase):
         mocked_client = Mock()
         mocked_client.responses.create.return_value = Mock(output_text="REJECT: spam content")
 
-        with patch("projects.api.OpenAI", return_value=mocked_client):
+        with patch("openai.OpenAI", return_value=mocked_client):
             response = self.client.post(
                 f"/api/projects/{self.owner.handle}/{self.project.slug}/issues",
                 data=json.dumps(
@@ -449,7 +449,7 @@ class IssueApiTest(TestCase):
         mocked_client = Mock()
         mocked_client.responses.create.return_value = Mock(output_text="ALLOW")
 
-        with patch("projects.api.OpenAI", return_value=mocked_client):
+        with patch("openai.OpenAI", return_value=mocked_client):
             response = self.client.post(
                 f"/api/projects/{self.owner.handle}/{self.project.slug}/issues",
                 data=json.dumps(
@@ -650,7 +650,7 @@ class IssueApiTest(TestCase):
         mocked_client = Mock()
         mocked_client.responses.create.return_value = Mock(output_text="REJECT: spam")
 
-        with patch("projects.api.OpenAI", return_value=mocked_client):
+        with patch("openai.OpenAI", return_value=mocked_client):
             response = self.client.post(
                 f"/api/issues/{self.issue.id}/comments",
                 data=json.dumps({"body": "Buy followers and unlock premium now."}),
@@ -694,7 +694,7 @@ class IssueApiTest(TestCase):
         mocked_client = Mock()
         mocked_client.responses.create.return_value = Mock(output_text="ALLOW")
 
-        with patch("projects.api.OpenAI", return_value=mocked_client):
+        with patch("openai.OpenAI", return_value=mocked_client):
             response = self.client.post(
                 f"/api/issues/{self.issue.id}/comments",
                 data=json.dumps({"body": "Can we add keyboard shortcut support too?"}),
@@ -1382,7 +1382,7 @@ class EmbedWidgetTest(TestCase):
         mocked_client = Mock()
         mocked_client.responses.create.return_value = Mock(output_text="REJECT: spam")
 
-        with patch("projects.api.OpenAI", return_value=mocked_client):
+        with patch("openai.OpenAI", return_value=mocked_client):
             response = self.post_submission()
 
         self.assertEqual(response.status_code, 400)
@@ -1396,7 +1396,7 @@ class EmbedWidgetTest(TestCase):
         mocked_client = Mock()
         mocked_client.responses.create.side_effect = RuntimeError("moderation timeout")
 
-        with patch("projects.api.OpenAI", return_value=mocked_client):
+        with patch("openai.OpenAI", return_value=mocked_client):
             response = self.post_submission()
 
         self.assertEqual(response.status_code, 503)
@@ -2255,7 +2255,7 @@ Safe and transparent defaults.
 
     @override_settings(OPENAI_API_KEY="test-key")
     @patch("projects.api._moderate_issue_submission")
-    @patch("projects.api.OpenAI")
+    @patch("openai.OpenAI")
     def test_malformed_scope_output_fails_open_without_raw_output_storage(
         self, openai_client, _moderation
     ):

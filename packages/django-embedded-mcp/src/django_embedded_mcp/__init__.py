@@ -1,5 +1,7 @@
 """Shared primitives for embedding OAuth-backed MCP servers in Django products."""
 
+from typing import TYPE_CHECKING
+
 __version__ = "0.3.0"
 
 from .challenges import build_auth_failure_challenge, build_bearer_challenge
@@ -15,7 +17,6 @@ from .dcr import (
     PublicClientRegistration,
     parse_public_client_registration,
 )
-from .http import MCPAuthCORSMiddleware, non_header_bearer_sources
 from .metadata import (
     build_authorization_server_metadata,
     build_protected_resource_metadata,
@@ -34,7 +35,25 @@ from .resource import (
     canonical_resource_from_pairs,
     validate_canonical_url,
 )
-from .tokens import DigestTokenVerifier
+
+if TYPE_CHECKING:
+    from .http import MCPAuthCORSMiddleware, non_header_bearer_sources
+    from .tokens import DigestTokenVerifier
+
+
+def __getattr__(name: str):
+    # Django's OAuth models need the URL helpers, but only the MCP server
+    # needs the SDK and its protocol models.
+    if name == "DigestTokenVerifier":
+        from .tokens import DigestTokenVerifier
+
+        return DigestTokenVerifier
+    if name in {"MCPAuthCORSMiddleware", "non_header_bearer_sources"}:
+        from . import http
+
+        return getattr(http, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "CallbackProfile",

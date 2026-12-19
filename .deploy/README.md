@@ -54,8 +54,15 @@ this step, so CSS-only changes also version the loader. S3 uploads use a one-yea
 immutable cache policy for hashed files and revalidation for unversioned files
 and the manifest.
 Keep older hashed assets available for pages or third-party embeds that still
-reference them; do not use `collectstatic --clear` during a release. The manifest
-must be published successfully before services restart. Local development uses
+reference them. Do not use `collectstatic --clear` during a release. After S3
+publication, `collectstatic` atomically replaces a local copy of the manifest at
+`STATIC_ROOT/<bucket>.json`. This directory must be writable by the app user.
+Workers read the local copy on cold start and fall back to S3 if it is missing.
+Run `collectstatic` on each app host for both releases and rollbacks.
+
+Gunicorn reads `gunicorn.conf.py` from the checkout and initializes Django once
+before forking workers. Restart the Gunicorn master on code changes. Socket
+activation and idle shutdown remain under StageOps control. Local development uses
 unhashed paths with `DEBUG=True`; production-style local runs require
 `collectstatic`. The test runner uses plain static storage except for the
 manifest integration tests.
